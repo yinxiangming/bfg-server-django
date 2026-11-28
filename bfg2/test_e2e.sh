@@ -1,20 +1,20 @@
-#!/bin/bash
-# BFG2 E2E Test Runner
-# Run all end-to-end tests
+#!/usr/bin/env bash
+set -euo pipefail
 
-cd "$(dirname "$0")"
+cd -- "$(dirname -- "$0")"
 
-# Activate virtual environment
-if [ -d "venv" ]; then
-    source venv/bin/activate
+if [[ -n "${PYTHON:-}" ]]; then
+    python_bin="$PYTHON"
+elif [[ -n "${VIRTUAL_ENV:-}" ]]; then
+    python_bin=python
+elif [[ -x ../.venv/bin/python ]]; then
+    python_bin=../.venv/bin/python
+elif [[ -x venv/bin/python ]]; then
+    python_bin=venv/bin/python
 else
-    echo "Error: Virtual environment not found. Please create it first:"
-    echo "  python -m venv venv"
-    echo "  source venv/bin/activate"
-    echo "  pip install -r requirements.txt"
-    exit 1
+    python_bin=python3
 fi
 
-# Run E2E tests
-python -m pytest tests/e2e/ -v --tb=short -m e2e
+export DJANGO_SETTINGS_MODULE=tests.settings
+exec "$python_bin" -m pytest tests/test_api_key_e2e.py -v --tb=short "$@"
 

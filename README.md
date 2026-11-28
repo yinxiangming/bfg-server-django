@@ -247,16 +247,17 @@ Authorization: Bearer <access_token>
 
 ## E2E Testing
 
-The project has a separate HTTP end-to-end test suite at `bfg-server-test-e2e/`. Tests run against a live server — no mocking.
+The BFG2 API Key E2E suite uses Django's test client with an isolated SQLite
+test database. It covers key management, authentication, and workspace isolation.
 
 ```bash
-cd ../../bfg-server-test-e2e
-pip install -r requirements.txt
-cp .env.example .env    # set BASE_URL, credentials
-pytest e2e/ -m e2e -v
+python -m pip install -r requirements-dev.txt
+make test-bfg2-e2e
 ```
 
-See [bfg-server-test-e2e/README.md](../../bfg-server-test-e2e/README.md) for details.
+To use a specific virtual environment, set `PYTHON` to its absolute interpreter
+path. To invoke pytest directly from `bfg2/`, run
+`python -m pytest tests/test_api_key_e2e.py -v --tb=short`.
 
 ---
 

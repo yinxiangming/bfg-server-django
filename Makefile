@@ -14,7 +14,7 @@ help:
 # BFG2 E2E Tests
 test-bfg2-e2e:
 	@echo "Running BFG2 E2E tests..."
-	cd bfg2 && source venv/bin/activate && python -m pytest tests/e2e/ -v --tb=short -m e2e
+	bash bfg2/test_e2e.sh
 
 # BFG2 All Tests
 test-bfg2-all:

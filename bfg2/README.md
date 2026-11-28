@@ -71,60 +71,29 @@ python manage.py migrate
 
 ## Testing
 
-### E2E Test Suite
+The API Key E2E suite exercises key creation, authentication, rotation,
+deactivation, deletion, and workspace isolation through Django's test client.
+It runs on SQLite without a running server.
 
-BFG2 includes a comprehensive E2E test suite with **19 tests** covering the complete business workflow:
-
-| Test Module | Tests | Coverage |
-|------------|-------|----------|
-| `test_01_registration.py` | 3 | Workspace, Customer, Address creation |
-| `test_02_website_setup.py` | 2 | Site and Page management |
-| `test_03_store_setup.py` | 2 | Warehouse and Store setup |
-| `test_04_product_mgmt.py` | 2 | Product and Variant management |
-| `test_05_media_upload.py` | 1 | Media upload |
-| `test_06_warehouse_setup.py` | 2 | Warehouse configuration and inventory |
-| `test_07_shopping_flow.py` | 2 | Cart and checkout |
-| `test_08_payment_flow.py` | 2 | Payment creation and processing |
-| `test_09_fulfillment.py` | 2 | Consignment creation and tracking |
-| `test_10_full_workflow.py` | 1 | Complete customer journey |
-
-**Status:** ✅ All 19 tests passing (100%)
-
-### Run E2E Tests
+From the Django server repository:
 
 ```bash
-# Method 1: Using the test script (recommended)
-./test_e2e.sh
-
-# Method 2: Direct command
-source venv/bin/activate
-python -m pytest tests/e2e/ -v
-
-# Method 3: Quick run (quiet mode)
-python -m pytest tests/e2e/ -q
-
-# Method 4: Run specific test file
-python -m pytest tests/e2e/test_01_registration.py -v
-
-# Method 5: Run specific test
-python -m pytest tests/e2e/test_04_product_mgmt.py::TestProductManagement::test_product_creation -vv
-
-# Method 6: Run with debug output
-python -m pytest tests/e2e/ -vv -s
-
-# Method 7: Stop at first failure
-python -m pytest tests/e2e/ -x
+python -m pip install -r requirements-dev.txt
+make test-bfg2-e2e
 ```
 
-### Test Features
+From the BFG2 directory:
 
-- ✅ **Complete workflow coverage** - From registration to fulfillment
-- ✅ **In-memory database** - Fast, isolated test runs
-- ✅ **Factory-based fixtures** - Consistent test data
-- ✅ **API testing** - Full REST API validation
-- ✅ **Multi-workspace aware** - Tests workspace isolation
+```bash
+./test_e2e.sh
+./test_e2e.sh -q -x
+# Equivalent with an active test environment:
+python -m pytest tests/test_api_key_e2e.py -v --tb=short
+```
 
-All tests use an in-memory SQLite database and run automatically with migrations applied.
+The script uses the active Python environment, then the server's `.venv` or
+BFG2's `venv`. Set `PYTHON` to an absolute interpreter path to override it.
+For the full BFG2 suite, run `python -m pytest tests/ -v --tb=short`.
 
 ## Documentation
 

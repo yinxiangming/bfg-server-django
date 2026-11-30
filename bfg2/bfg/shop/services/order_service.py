@@ -1184,8 +1184,6 @@ class OrderService(BaseService):
         order.status = 'cancelled'
         order.cancellation_reason = reason
         order.cancellation_state = cancellation_state
-        order.cancellation_requested_at = timezone.now()
-        order.cancellation_requested_by = self.user
         if reason:
             order.admin_note = f"Cancelled: {reason}\n{order.admin_note}"
         order.save()
@@ -1204,7 +1202,14 @@ class OrderService(BaseService):
             description += f" - Reason: {reason}"
         audit.log_update(
             order,
-            changes={'status': {'old': old_status, 'new': 'cancelled'}},
+            changes={
+                'status': {'old': old_status, 'new': 'cancelled'},
+                'fulfillment_cancellation': {
+                    'event': 'requested',
+                    'state': cancellation_state,
+                    'reason': reason,
+                },
+            },
             description=description,
         )
         

@@ -24,4 +24,9 @@ class Migration(migrations.Migration):
                 name='delivery_consignment_workspace_idempotency_uniq',
             ),
         ),
+        migrations.AlterField(
+            model_name='trackingevent',
+            name='event_type',
+            field=models.CharField(choices=[('created', 'Created'), ('status_change', 'Status Changed'), ('attribute_change', 'Attribute Changed'), ('picked_up', 'Picked Up'), ('staff_handoff', 'Staff Carrier Handoff'), ('in_transit', 'In Transit'), ('out_for_delivery', 'Out for Delivery'), ('delivered', 'Delivered'), ('exception', 'Exception'), ('returned', 'Returned'), ('note_added', 'Note Added'), ('customer_changed', 'Customer Changed')], max_length=50, verbose_name='Event Type'),
+        ),
     ]

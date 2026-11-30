@@ -1099,18 +1099,27 @@ class OrderViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_409_CONFLICT,
             )
         if order.status != 'cancelled' or order.cancellation_state != 'warehouse_stop_requested':
+            detail = 'This order is not waiting for warehouse stop confirmation.'
+            if order.status == 'cancelled' and order.cancellation_state == 'none':
+                detail = 'This legacy cancellation has no recorded stop request; reconcile it manually.'
             return Response(
-                {'detail': 'This order is not waiting for warehouse stop confirmation.'},
+                {'detail': detail},
                 status=status.HTTP_409_CONFLICT,
             )
+        previous = order.cancellation_state
         order.cancellation_state = 'warehouse_stopped'
-        order.warehouse_stopped_at = timezone.now()
-        order.warehouse_stopped_by = request.user
         service = OrderService(workspace=request.workspace, user=request.user)
         service.release_stock_reservations(order)
-        order.save(update_fields=[
-            'cancellation_state', 'warehouse_stopped_at', 'warehouse_stopped_by', 'updated_at',
-        ])
+        order.save(update_fields=['cancellation_state', 'updated_at'])
+        from bfg.common.services import AuditService
+        AuditService(workspace=request.workspace, user=request.user).log_update(
+            order,
+            changes={'fulfillment_cancellation': {
+                'event': 'warehouse_stopped',
+                'state': {'old': previous, 'new': 'warehouse_stopped'},
+            }},
+            description=f'Warehouse stop confirmed for order {order.order_number}',
+        )
         return Response(self.get_serializer(order).data)
 
     @transaction.atomic
@@ -1217,14 +1226,23 @@ class OrderViewSet(viewsets.ModelViewSet):
             )
         service = OrderService(workspace=request.workspace, user=request.user)
         service.release_stock_reservations(order)
+        previous = order.cancellation_state
         order.cancellation_state = 'carrier_intercepted'
         order.carrier_intercept_reference = reference
-        order.carrier_intercepted_at = timezone.now()
-        order.carrier_intercepted_by = request.user
         order.save(update_fields=[
             'cancellation_state', 'carrier_intercept_reference',
-            'carrier_intercepted_at', 'carrier_intercepted_by', 'updated_at',
+            'updated_at',
         ])
+        from bfg.common.services import AuditService
+        AuditService(workspace=request.workspace, user=request.user).log_update(
+            order,
+            changes={'fulfillment_cancellation': {
+                'event': 'carrier_intercepted',
+                'state': {'old': previous, 'new': 'carrier_intercepted'},
+                'reference': reference,
+            }},
+            description=f'Carrier interception confirmed for order {order.order_number}',
+        )
         for ticket in tickets:
             SupportTicketMessage.objects.create(
                 ticket=ticket,

@@ -240,6 +240,11 @@ class TrackingEventSerializer(serializers.ModelSerializer):
     target_type = serializers.CharField(source='content_type.model', read_only=True)
     target_id = serializers.IntegerField(source='object_id', read_only=True)
     
+    def validate_event_type(self, value):
+        if value == 'staff_handoff':
+            raise serializers.ValidationError('Use the warehouse handoff action.')
+        return value
+
     class Meta:
         model = TrackingEvent
         fields = [
@@ -280,6 +285,8 @@ class ConsignmentListSerializer(serializers.ModelSerializer):
     package_count = serializers.SerializerMethodField()
     state = serializers.CharField(read_only=True)  # State changes use the locked action.
     carrier_custody = serializers.SerializerMethodField()
+    handed_off_at = serializers.SerializerMethodField()
+    handed_off_by = serializers.SerializerMethodField()
     
     class Meta:
         model = Consignment
@@ -304,6 +311,16 @@ class ConsignmentListSerializer(serializers.ModelSerializer):
     def get_carrier_custody(self, obj):
         from bfg.delivery.custody import consignment_indicates_custody
         return consignment_indicates_custody(obj)
+
+    def get_handed_off_at(self, obj):
+        from bfg.delivery.custody import staff_handoff_event
+        event = staff_handoff_event(obj)
+        return event.event_time if event else None
+
+    def get_handed_off_by(self, obj):
+        from bfg.delivery.custody import staff_handoff_event
+        event = staff_handoff_event(obj)
+        return event.created_by_id if event else None
     
     def to_representation(self, instance):
         """Convert state to string for JSON serialization"""
@@ -378,6 +395,8 @@ class ConsignmentDetailSerializer(serializers.ModelSerializer):
     tracking_events = TrackingEventSerializer(many=True, read_only=True)
     order_ids = serializers.SerializerMethodField()
     carrier_custody = serializers.SerializerMethodField()
+    handed_off_at = serializers.SerializerMethodField()
+    handed_off_by = serializers.SerializerMethodField()
     
     class Meta:
         model = Consignment
@@ -404,6 +423,16 @@ class ConsignmentDetailSerializer(serializers.ModelSerializer):
     def get_carrier_custody(self, obj):
         from bfg.delivery.custody import consignment_indicates_custody
         return consignment_indicates_custody(obj)
+
+    def get_handed_off_at(self, obj):
+        from bfg.delivery.custody import staff_handoff_event
+        event = staff_handoff_event(obj)
+        return event.event_time if event else None
+
+    def get_handed_off_by(self, obj):
+        from bfg.delivery.custody import staff_handoff_event
+        event = staff_handoff_event(obj)
+        return event.created_by_id if event else None
 
 
 class ManifestListSerializer(serializers.ModelSerializer):

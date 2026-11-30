@@ -670,7 +670,10 @@ class OrderListSerializer(serializers.ModelSerializer):
             'total', 'currency_code', 'item_count', 'items', 'customer_note', 'packages_count',
             'cancellation_state', 'created_at'
         ]
-        read_only_fields = ['id', 'order_number', 'created_at']
+        read_only_fields = [
+            'id', 'order_number', 'status', 'payment_status',
+            'cancellation_state', 'created_at',
+        ]
     
     def get_item_count(self, obj):
         """Get order item count"""
@@ -795,7 +798,10 @@ class OrderDetailSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             'id', 'order_number', 'created_at', 'updated_at',
-            'paid_at', 'shipped_at', 'delivered_at'
+            'status', 'payment_status', 'paid_at', 'shipped_at', 'delivered_at',
+            'cancellation_reason', 'cancellation_state',
+            'cancellation_requested_at', 'warehouse_stopped_at',
+            'carrier_intercepted_at', 'carrier_intercept_reference',
         ]
     
     def get_attachments(self, obj):

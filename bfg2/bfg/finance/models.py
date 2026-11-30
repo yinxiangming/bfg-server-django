@@ -625,16 +625,14 @@ class Refund(models.Model):
         choices=PROCESSING_METHOD_CHOICES,
         default='original_gateway',
     )
-    forwarded_to = models.CharField(_("Forwarded To"), max_length=255, blank=True)
-    forwarded_at = models.DateTimeField(null=True, blank=True)
-    manual_completed_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
+    forwarded_to = models.ForeignKey(
+        'common.StaffMember',
+        on_delete=models.PROTECT,
         null=True,
         blank=True,
-        related_name='manual_refunds_completed',
+        related_name='manual_refunds_forwarded',
+        verbose_name=_("Forwarded To"),
     )
-    
     status = models.CharField(_("Status"), max_length=20, choices=STATUS_CHOICES, default='pending')
     
     # Gateway response

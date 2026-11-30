@@ -936,7 +936,7 @@ class RefundViewSet(viewsets.ModelViewSet):
         """Refund issuance requires payment update permission, not create permission."""
         classes = (
             [IsAuthenticated, CanProcessRefunds]
-            if self.action in {'create', 'complete_manual'}
+            if self.action in {'create', 'complete_manual', 'handlers'}
             else self.permission_classes
         )
         return [permission_class() for permission_class in classes]
@@ -945,7 +945,8 @@ class RefundViewSet(viewsets.ModelViewSet):
         queryset = Refund.objects.filter(
             payment__workspace=self.request.workspace
         ).select_related(
-            'payment__customer', 'payment__currency'
+            'payment__customer', 'payment__currency',
+            'forwarded_to__user',
         ).order_by('-created_at')
         payment_id = self.request.query_params.get('payment')
         if payment_id:
@@ -989,7 +990,7 @@ class RefundViewSet(viewsets.ModelViewSet):
         amount = Decimal(str(serializer.validated_data['amount']))
         reason = serializer.validated_data.get('reason', '')
         processing_method = serializer.validated_data.get('processing_method', 'original_gateway')
-        forwarded_to = serializer.validated_data.get('forwarded_to', '')
+        forwarded_to = serializer.validated_data.get('forwarded_to')
         idempotency_key = (self.request.headers.get('Idempotency-Key') or '').strip()
         if not idempotency_key:
             from rest_framework.exceptions import ValidationError
@@ -1046,11 +1047,39 @@ class RefundViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_409_CONFLICT,
             )
         service = PaymentService(workspace=request.workspace, user=request.user)
-        refund = service._finalize_confirmed_refund(refund.pk, f'manual-{refund.pk}')
-        if refund.manual_completed_by_id is None:
-            refund.manual_completed_by = request.user
-            refund.save(update_fields=['manual_completed_by'])
+        refund = service._finalize_confirmed_refund(
+            refund.pk,
+            f'manual-{refund.pk}',
+            completed_by=request.user,
+        )
         return Response(self.get_serializer(refund).data)
+
+    @action(detail=False, methods=['get'], url_path='handlers')
+    def handlers(self, request):
+        """Active staff users eligible to receive a manual refund handoff."""
+        from django.db.models import Q
+        from bfg.common.models import StaffMember
+        from bfg.common.serializers import StaffMemberSerializer
+
+        queryset = StaffMember.all_objects.filter(
+            workspace=request.workspace,
+            is_active=True,
+            user__is_active=True,
+        ).select_related('user', 'role')
+        search = (request.query_params.get('search') or '').strip()
+        if search:
+            queryset = queryset.filter(
+                Q(user__first_name__icontains=search)
+                | Q(user__last_name__icontains=search)
+                | Q(user__username__icontains=search)
+                | Q(user__email__icontains=search)
+            )
+        queryset = queryset.order_by('user__first_name', 'user__last_name', 'user__username', 'pk')
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            data = StaffMemberSerializer(page, many=True, context={'request': request}).data
+            return self.get_paginated_response(data)
+        return Response(StaffMemberSerializer(queryset, many=True, context={'request': request}).data)
 
 
 class TaxRateViewSet(viewsets.ModelViewSet):

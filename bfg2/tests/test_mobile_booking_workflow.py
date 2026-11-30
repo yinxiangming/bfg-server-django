@@ -95,3 +95,26 @@ def test_reschedule_proposal_keeps_current_slot_and_is_workspace_scoped():
     assert booking.timeslot_id == current.id
     assert booking.metadata['reschedule_proposal']['timeslot'] == proposed.id
     assert booking.metadata['reschedule_proposal']['date'] == proposed.date.isoformat()
+
+
+@pytest.mark.django_db
+def test_move_booking_transfers_capacity_once_then_cancel_blocks_changes():
+    workspace = make_workspace('mobile-booking-move')
+    client = staff_client(workspace)
+    source = make_slot(workspace, offset=2)
+    target = make_slot(workspace, offset=3)
+    source.current_bookings = 1
+    source.save(update_fields=['current_bookings'])
+    booking = Booking.objects.create(workspace=workspace, timeslot=source, name='Customer', status='confirmed')
+    url = f'/api/v1/web/bookings/{booking.pk}/'
+    for _ in range(2):
+        moved = client.post(url + 'reschedule/', {'timeslot': target.pk}, format='json')
+        assert moved.status_code == 200, moved.data
+    source.refresh_from_db()
+    target.refresh_from_db()
+    assert (source.current_bookings, target.current_bookings) == (0, 1)
+    assert client.post(url + 'cancel/').status_code == 200
+    target.refresh_from_db()
+    assert target.current_bookings == 0
+    assert client.post(url + 'confirm/').status_code == 400
+    assert client.post(url + 'reschedule/', {'timeslot': source.pk}).status_code == 400

@@ -1,10 +1,12 @@
 """Safety contracts used by the merchant mobile order workflow."""
 
 from decimal import Decimal
+import hashlib
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from django.db import IntegrityError
 from rest_framework.test import APIClient
 
 from bfg.common.models import Address, Customer, Media, StaffMember, StaffRole, User, Workspace
@@ -15,9 +17,11 @@ from bfg.delivery.models import (
     FreightState,
     FreightStatus,
     Package,
+    TrackingEvent,
     Warehouse,
 )
-from bfg.finance.models import Currency, Payment, PaymentGateway, Refund
+from bfg.finance.models import Currency, Payment, PaymentGateway, Refund, Transaction
+from bfg.finance.services import PaymentService
 from bfg.finance.serializers import PaymentSerializer, RefundSerializer
 from bfg.shop.models import (
     Order, OrderItem, OrderItemStockReservation, Product, ProductVariant,
@@ -209,7 +213,7 @@ def test_ship_order_replays_the_existing_consignment_instead_of_booking_twice():
         type='package',
         state=FreightState.PENDING.value,
     )
-    FreightStatus.objects.create(
+    consignment_status = FreightStatus.objects.create(
         workspace=workspace,
         code='mobile-consignment-pending',
         name='Pending',
@@ -348,6 +352,67 @@ def test_ship_order_replays_the_existing_consignment_instead_of_booking_twice():
     assert uncertain_replay.data['consignment_number'] == uncertain_consignment.consignment_number
     assert uncertain_package.consignment_id == uncertain_consignment.id
     uncertain_ship.assert_called_once()
+
+    # Simulate two workers both missing the first lookup, then the current
+    # worker losing the database workspace/key unique race. It must replay the
+    # committed winner rather than turn the duplicate-key exception into 400.
+    race_order = make_order(workspace, customer, 'MOBILE-SHIP-RACE')
+    race_order.shipping_address = address
+    race_order.save(update_fields=['shipping_address'])
+    race_package = Package.objects.create(
+        order=race_order,
+        package_number='MOBILE-PACKAGE-RACE',
+        weight=Decimal('1.00'),
+        pieces=1,
+        state=FreightState.PENDING.value,
+        status=package_status,
+    )
+    race_key = 'mobile-ship-race'
+    race_fingerprint = hashlib.sha256(
+        f'{race_order.pk}:{carrier.pk}:{service.code}:{[race_package.id]}:{address.id}'.encode('utf-8')
+    ).hexdigest()
+    winner = Consignment.objects.create(
+        workspace=workspace,
+        consignment_number='CON-MOBILE-RACE-WINNER',
+        idempotency_key=race_key,
+        idempotency_fingerprint=race_fingerprint,
+        service=service,
+        sender_address=address,
+        recipient_address=address,
+        state=FreightState.PENDING.value,
+        status=consignment_status,
+    )
+    winner.orders.add(race_order)
+    real_filter = Consignment.objects.filter
+    key_lookups = 0
+
+    def hide_winner_from_first_lookup(*args, **kwargs):
+        nonlocal key_lookups
+        if kwargs.get('idempotency_key') == race_key:
+            key_lookups += 1
+            if key_lookups == 1:
+                return Consignment.objects.none()
+        return real_filter(*args, **kwargs)
+
+    with patch.object(Consignment.objects, 'filter', side_effect=hide_winner_from_first_lookup), patch(
+        'bfg.delivery.services.DeliveryService.create_consignment',
+        side_effect=IntegrityError('duplicate workspace/idempotency key'),
+    ):
+        raced = client.post(
+            url,
+            {
+                'order_id': race_order.id,
+                'service_code': service.code,
+                'package_ids': [race_package.id],
+                'shipping_address_id': address.id,
+            },
+            format='json',
+            HTTP_IDEMPOTENCY_KEY=race_key,
+        )
+
+    assert raced.status_code == 200, raced.data
+    assert raced.data['idempotent_replay'] is True
+    assert raced.data['consignment_id'] == winner.id
 
     staff_user = User.objects.create_user(username='mobile-shipment-staff', password='x')
     role = StaffRole.objects.create(
@@ -548,6 +613,11 @@ def test_handed_off_order_enters_carrier_intercept_instead_of_claiming_warehouse
         {},
         format='json',
     )
+    repeated_handoff = client.post(
+        f'/api/v1/delivery/consignments/{consignment.consignment_number}/handoff/',
+        {},
+        format='json',
+    )
     cancelled = client.post(
         f'/api/v1/shop/orders/{order.id}/cancel/',
         {'reason': 'Customer requested cancellation'},
@@ -556,6 +626,14 @@ def test_handed_off_order_enters_carrier_intercept_instead_of_claiming_warehouse
 
     order.refresh_from_db()
     assert handed_off.status_code == 200, handed_off.data
+    assert repeated_handoff.status_code == 200, repeated_handoff.data
+    assert handed_off.data['handed_off_at'] is not None
+    assert handed_off.data['handed_off_by'] == admin.id
+    assert TrackingEvent.objects.filter(
+        workspace=workspace,
+        object_id=consignment.id,
+        event_type='staff_handoff',
+    ).count() == 1
     assert cancelled.status_code == 200, cancelled.data
     assert order.cancellation_state == 'carrier_intercept_required'
 
@@ -613,6 +691,7 @@ def test_legacy_in_transit_state_blocks_warehouse_stop_and_holds_stock_until_car
         recipient_address=address, state=FreightState.SHIPPED.value, status=in_transit,
     )
     consignment.orders.add(order)
+    assert consignment.handed_off_at is None
     admin = User.objects.create_superuser(username='mobile-legacy-admin', password='x')
     client = APIClient()
     client.force_authenticate(user=admin)
@@ -670,6 +749,7 @@ def test_legacy_in_transit_state_blocks_warehouse_stop_and_holds_stock_until_car
     assert order.cancellation_state == 'carrier_intercepted'
     assert order.carrier_intercept_reference == 'CARRIER-CASE-10482'
     assert order.carrier_intercepted_at is not None
+    assert order.carrier_intercepted_by == admin
     assert inventory.reserved == 0
     assert reservation.state == 'released'
     ticket = SupportTicket.all_objects.get(pk=followup.data['id'])
@@ -678,6 +758,37 @@ def test_legacy_in_transit_state_blocks_warehouse_stop_and_holds_stock_until_car
     assert ticket.messages.filter(
         is_internal=True, message__contains='CARRIER-CASE-10482',
     ).exists()
+
+
+@pytest.mark.django_db
+def test_order_patch_cannot_write_fulfillment_workflow_fields():
+    workspace = make_workspace('mobile-patch-workflow')
+    customer = make_customer(workspace, 'mobile-patch-workflow-customer')
+    order = make_order(workspace, customer, 'MOBILE-PATCH-WORKFLOW')
+    admin = User.objects.create_superuser(username='mobile-patch-workflow-admin', password='x')
+    client = APIClient()
+    client.force_authenticate(user=admin)
+    client.credentials(HTTP_X_WORKSPACE_ID=str(workspace.id))
+
+    response = client.patch(
+        f'/api/v1/shop/orders/{order.id}/',
+        {
+            'status': 'cancelled',
+            'payment_status': 'refunded',
+            'cancellation_state': 'warehouse_stopped',
+            'cancellation_reason': 'Bypass the workflow',
+            'carrier_intercept_reference': 'BYPASS-1',
+        },
+        format='json',
+    )
+
+    order.refresh_from_db()
+    assert response.status_code == 200, response.data
+    assert order.status == 'pending'
+    assert order.payment_status == 'paid'
+    assert order.cancellation_state == 'none'
+    assert order.cancellation_reason == ''
+    assert order.carrier_intercept_reference == ''
 
 
 @pytest.mark.django_db
@@ -735,6 +846,13 @@ def test_manual_refund_reserves_balance_and_is_not_completed_until_explicit_conf
         status='completed',
     )
     admin = User.objects.create_superuser(username='mobile-manual-refund-admin', password='x')
+    role = StaffRole.objects.create(workspace=workspace, name='Finance', code='finance')
+    handler_user = User.objects.create_user(
+        username='mobile-manual-handler', first_name='Mina', last_name='Ledger', password='x',
+    )
+    handler = StaffMember.all_objects.create(
+        workspace=workspace, user=handler_user, role=role, is_active=True,
+    )
     client = APIClient()
     client.force_authenticate(user=admin)
     client.credentials(HTTP_X_WORKSPACE_ID=str(workspace.id))
@@ -743,11 +861,13 @@ def test_manual_refund_reserves_balance_and_is_not_completed_until_explicit_conf
         'amount': '20.00',
         'reason': 'Damaged item',
         'processing_method': 'manual',
-        'forwarded_to': 'Finance team',
+        'forwarded_to': handler.id,
     }
     headers = {'HTTP_IDEMPOTENCY_KEY': 'mobile-manual-refund-one'}
 
     first = client.post('/api/v1/finance/refunds/', payload, format='json', **headers)
+    handler.is_active = False
+    handler.save(update_fields=['is_active'])
     replay = client.post('/api/v1/finance/refunds/', payload, format='json', **headers)
     excessive = client.post(
         '/api/v1/finance/refunds/',
@@ -762,7 +882,10 @@ def test_manual_refund_reserves_balance_and_is_not_completed_until_explicit_conf
     assert excessive.status_code == 400, excessive.data
     assert refund.processing_method == 'manual'
     assert refund.status == 'processing'
-    assert refund.forwarded_at is not None
+    assert refund.forwarded_to_id == handler.id
+    assert first.data['forwarded_to_user_id'] == handler_user.id
+    assert first.data['forwarded_to_display'] == 'Mina Ledger'
+    assert first.data['forwarded_at'] == first.data['created_at']
     assert refund.completed_at is None
 
     completed = client.post(f'/api/v1/finance/refunds/{refund.id}/complete-manual/', {}, format='json')
@@ -770,7 +893,118 @@ def test_manual_refund_reserves_balance_and_is_not_completed_until_explicit_conf
     assert completed.status_code == 200, completed.data
     assert refund.status == 'completed'
     assert refund.completed_at is not None
-    assert refund.manual_completed_by_id == admin.id
+    from bfg.finance.serializers import RefundSerializer
+    assert RefundSerializer(refund).data["manual_completed_by"] == admin.id
+    ledger = Transaction.objects.get(
+        payment=payment, transaction_type='refund', source_type='refund', source_id=refund.id,
+    )
+    assert ledger.created_by_id == admin.id
+    assert ledger.amount == Decimal('-20.00')
+
+    other_admin = User.objects.create_superuser(username='mobile-manual-refund-other-admin', password='x')
+    client.force_authenticate(user=other_admin)
+    completed_replay = client.post(
+        f'/api/v1/finance/refunds/{refund.id}/complete-manual/', {}, format='json',
+    )
+    refund.refresh_from_db()
+    ledger.refresh_from_db()
+    assert completed_replay.status_code == 200
+    assert RefundSerializer(refund).data["manual_completed_by"] == admin.id
+    assert ledger.created_by_id == admin.id
+    assert Transaction.objects.filter(
+        payment=payment, transaction_type='refund', source_type='refund', source_id=refund.id,
+    ).count() == 1
+
+
+@pytest.mark.django_db
+def test_manual_refund_handler_is_active_and_workspace_scoped_and_completion_is_atomic(monkeypatch):
+    workspace = make_workspace('mobile-manual-refund-scope')
+    other_workspace = make_workspace('mobile-manual-refund-other')
+    customer = make_customer(workspace, 'mobile-manual-refund-scope-customer')
+    order = make_order(workspace, customer, 'MOBILE-MANUAL-REFUND-SCOPE')
+    currency = Currency.objects.create(code='MMS', name='Manual scope currency', symbol='$')
+    payment = Payment.all_objects.create(
+        workspace=workspace,
+        customer=customer,
+        order=order,
+        currency=currency,
+        payment_number='PAY-MOBILE-MANUAL-SCOPE',
+        amount=Decimal('68.00'),
+        status='completed',
+    )
+    role = StaffRole.objects.create(workspace=workspace, name='Finance', code='finance')
+    other_role = StaffRole.objects.create(
+        workspace=other_workspace, name='Finance', code='finance',
+    )
+    active_user = User.objects.create_user(
+        username='active-refund-handler', first_name='Active', last_name='Handler', password='x',
+    )
+    inactive_user = User.objects.create_user(username='inactive-refund-handler', password='x')
+    foreign_user = User.objects.create_user(username='foreign-refund-handler', password='x')
+    active = StaffMember.all_objects.create(
+        workspace=workspace, user=active_user, role=role, is_active=True,
+    )
+    inactive = StaffMember.all_objects.create(
+        workspace=workspace, user=inactive_user, role=role, is_active=False,
+    )
+    foreign = StaffMember.all_objects.create(
+        workspace=other_workspace, user=foreign_user, role=other_role, is_active=True,
+    )
+    admin = User.objects.create_superuser(username='mobile-manual-refund-scope-admin', password='x')
+    client = APIClient()
+    client.force_authenticate(user=admin)
+    client.credentials(HTTP_X_WORKSPACE_ID=str(workspace.id))
+
+    handlers = client.get('/api/v1/finance/refunds/handlers/?search=Active&page_size=10')
+    handler_rows = response_rows(handlers)
+    assert handlers.status_code == 200
+    assert [row['id'] for row in handler_rows] == [active.id]
+
+    base_payload = {
+        'payment': payment.id,
+        'amount': '10.00',
+        'reason': 'Manual scope check',
+        'processing_method': 'manual',
+    }
+    inactive_response = client.post(
+        '/api/v1/finance/refunds/',
+        {**base_payload, 'forwarded_to': inactive.id},
+        format='json',
+        HTTP_IDEMPOTENCY_KEY='inactive-manual-refund-handler',
+    )
+    foreign_response = client.post(
+        '/api/v1/finance/refunds/',
+        {**base_payload, 'forwarded_to': foreign.id},
+        format='json',
+        HTTP_IDEMPOTENCY_KEY='foreign-manual-refund-handler',
+    )
+    assert inactive_response.status_code == 400
+    assert foreign_response.status_code == 400
+    assert not Refund.objects.filter(
+        idempotency_key__in=['inactive-manual-refund-handler', 'foreign-manual-refund-handler'],
+    ).exists()
+
+    prepared = client.post(
+        '/api/v1/finance/refunds/',
+        {**base_payload, 'forwarded_to': active.id},
+        format='json',
+        HTTP_IDEMPOTENCY_KEY='atomic-manual-refund-handler',
+    )
+    assert prepared.status_code == 201, prepared.data
+    refund = Refund.objects.get(pk=prepared.data['id'])
+
+    def fail_ledger(*_args, **_kwargs):
+        raise RuntimeError('ledger insert failed')
+
+    monkeypatch.setattr(PaymentService, '_create_transaction', fail_ledger)
+    with pytest.raises(RuntimeError, match='ledger insert failed'):
+        client.post(f'/api/v1/finance/refunds/{refund.id}/complete-manual/', {}, format='json')
+    refund.refresh_from_db()
+    assert refund.status == 'processing'
+    assert refund.completed_at is None
+    from bfg.finance.serializers import RefundSerializer
+    assert RefundSerializer(refund).data["manual_completed_by"] is None
+    assert not Transaction.objects.filter(source_type='refund', source_id=refund.id).exists()
 
 
 @pytest.mark.django_db

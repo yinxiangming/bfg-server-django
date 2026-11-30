@@ -752,23 +752,81 @@ class PaymentCreateSerializer(serializers.ModelSerializer):
         return data
 
 
+def _manual_refund_entries(refunds):
+    return Transaction.objects.filter(
+        workspace_id__in={r.payment.workspace_id for r in refunds}, source_type='refund',
+        transaction_type='refund', source_id__in=[r.pk for r in refunds],
+    ).select_related('created_by')
+
+
+class RefundListSerializer(serializers.ListSerializer):
+    def to_representation(self, data):
+        rows = list(data.all() if hasattr(data, 'all') else data)
+        completed = [r for r in rows if r.processing_method == 'manual' and r.status == 'completed']
+        actors = {(e.workspace_id, e.source_id): e.created_by for e in _manual_refund_entries(completed)} if completed else {}
+        for refund in completed:
+            refund._completion_actor = actors.get((refund.payment.workspace_id, refund.pk))
+        return super().to_representation(rows)
+
+
 class RefundSerializer(serializers.ModelSerializer):
     """Refund serializer"""
     payment_number = serializers.CharField(source='payment.payment_number', read_only=True)
     currency_code = serializers.CharField(source='payment.currency.code', read_only=True)
+    forwarded_at = serializers.SerializerMethodField()
+    forwarded_to_user_id = serializers.IntegerField(source='forwarded_to.user_id', read_only=True)
+    forwarded_to_display = serializers.SerializerMethodField()
+    manual_completed_by = serializers.SerializerMethodField()
+    manual_completed_by_display = serializers.SerializerMethodField()
     
     class Meta:
         model = Refund
+        list_serializer_class = RefundListSerializer
         fields = [
             'id', 'payment', 'payment_number', 'idempotency_key', 'amount',
             'currency_code', 'reason', 'status',
-            'processing_method', 'forwarded_to', 'forwarded_at',
+            'processing_method', 'forwarded_to', 'forwarded_to_user_id',
+            'forwarded_to_display', 'forwarded_at',
+            'manual_completed_by', 'manual_completed_by_display',
             'gateway_refund_id', 'created_at', 'completed_at'
         ]
         read_only_fields = [
             'id', 'idempotency_key', 'status', 'forwarded_at',
+            'forwarded_to_user_id', 'forwarded_to_display',
+            'manual_completed_by', 'manual_completed_by_display',
             'gateway_refund_id', 'created_at', 'completed_at',
         ]
+
+    @staticmethod
+    def _user_display(user):
+        if not user:
+            return None
+        return user.get_full_name() or user.username or user.email or f'#{user.pk}'
+
+    def get_forwarded_at(self, obj):
+        """The manual handoff occurs when the immutable refund request is created."""
+        if obj.processing_method != 'manual':
+            return None
+        return serializers.DateTimeField().to_representation(obj.created_at)
+
+    def get_forwarded_to_display(self, obj):
+        return self._user_display(obj.forwarded_to.user if obj.forwarded_to_id else None)
+
+    @staticmethod
+    def _completion_actor(obj):
+        if obj.processing_method != 'manual' or obj.status != 'completed':
+            return None
+        if not hasattr(obj, '_completion_actor'):
+            entry = _manual_refund_entries([obj]).first()
+            obj._completion_actor = entry.created_by if entry else None
+        return obj._completion_actor
+
+    def get_manual_completed_by(self, obj):
+        actor = self._completion_actor(obj)
+        return actor.pk if actor else None
+
+    def get_manual_completed_by_display(self, obj):
+        return self._user_display(self._completion_actor(obj))
     
     def validate(self, data):
         """Perform shape validation; locked balance checks live in PaymentService."""
@@ -776,7 +834,7 @@ class RefundSerializer(serializers.ModelSerializer):
         amount = data.get('amount')
         if amount is not None and Decimal(str(amount)) <= 0:
             raise serializers.ValidationError({'amount': 'Refund amount must be greater than zero.'})
-        if data.get('processing_method') == 'manual' and not str(data.get('forwarded_to') or '').strip():
+        if data.get('processing_method') == 'manual' and not data.get('forwarded_to'):
             raise serializers.ValidationError({'forwarded_to': 'Choose who will process the manual refund.'})
         return data
 

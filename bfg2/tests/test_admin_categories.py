@@ -120,3 +120,26 @@ def test_another_workspace_stays_out_of_reach(client, db):
     theirs = make_category(other, '别人家的', 'not-yours')
 
     assert client.get(detail_url(theirs)).status_code == 404
+
+
+def test_category_directory_orders_siblings_by_direct_count(client, workspace):
+    from bfg.shop.models import Product
+
+    a = make_category(workspace, 'A', 'a')
+    b = make_category(workspace, 'B', 'b')
+    sub = make_category(workspace, 'B child', 'b-child', parent=b)
+    product = Product.objects.create(workspace=workspace, name='Test', sku='CAT-1', slug='cat-1', price=2)
+    product.categories.add(b, sub)
+    url = '/api/v1/shop/categories/directory/'
+    result = client.get(url, {'ordering':'-product_count'}).data
+    rows = result['results'] if isinstance(result, dict) else result
+    assert [(r['id'], r['product_count'], r['has_children']) for r in rows] == [(b.pk, 1, True), (a.pk, 0, False)]
+    result = client.get(url, {'parent':b.pk}).data
+    rows = result['results'] if isinstance(result, dict) else result
+    assert [r['id'] for r in rows] == [sub.pk]
+    notes = f'/api/v1/shop/admin/products/{product.pk}/staff-notes/'
+    assert client.post(notes, {'note':'Stockroom copy only'}).status_code == 201
+    result = client.get(notes).data
+    rows = result['results'] if isinstance(result, dict) else result
+    assert rows[0]['description'] == 'Stockroom copy only'
+    assert 'Stockroom copy only' not in str(client.get(f'/api/v1/shop/products/{product.pk}/').data)

@@ -61,7 +61,7 @@ class ProductCategoryViewSet(viewsets.ModelViewSet):
             workspace=workspace
         ).select_related('parent').prefetch_related('children').order_by('order', 'name')
 
-        if self.action != 'list':
+        if self.action not in ('list', 'directory'):
             return queryset
 
         # Fall back rather than return nothing: the admin asks with the language
@@ -91,6 +91,29 @@ class ProductCategoryViewSet(viewsets.ModelViewSet):
             listed = listed.filter(name__icontains=term)
         return listed
     
+    @action(detail=False, methods=['get'])
+    def directory(self, request):
+        """One level at a time with direct product counts, ordered before pagination."""
+        from django.db.models import Count, Exists, F, OuterRef, Q
+
+        categories = self.get_queryset()
+        parent = request.query_params.get('parent')
+        if parent and not parent.isdecimal():
+            return Response({'parent': 'Invalid category.'}, status=400)
+        if parent or not request.query_params.get('search'):
+            categories = categories.filter(parent_id=parent or None)
+        ordering = request.query_params.get('ordering', 'name')
+        if ordering not in ('name', '-name', 'product_count', '-product_count'):
+            ordering = 'name'
+        rows = categories.annotate(
+            product_count=Count('products', distinct=True, filter=Q(products__workspace=request.workspace)),
+            has_children=Exists(ProductCategory.all_objects.filter(parent_id=OuterRef('pk'), workspace=request.workspace)),
+        ).order_by(F('parent_id').asc(nulls_first=True), ordering, 'name', 'pk').values(
+            'id', 'name', 'description', 'parent_id', 'product_count', 'has_children',
+        )
+        page = self.paginate_queryset(rows)
+        return self.get_paginated_response(page) if page is not None else Response(list(rows))
+
     def list(self, request, *args, **kwargs):
         """List categories, optionally as a tree structure"""
         response = super().list(request, *args, **kwargs)
@@ -248,6 +271,25 @@ class AdminProductViewSet(viewsets.ModelViewSet):
             'categories', 'tags', 'media_links__media', 'variants'
         )
         return _filter_products_queryset(queryset, self.request)
+
+    @action(detail=True, methods=['get', 'post'], url_path='staff-notes')
+    def staff_notes(self, request, pk=None):
+        from django.contrib.contenttypes.models import ContentType
+        from bfg.common.models import AuditLog
+
+        product = self.get_object()
+        scope = dict(workspace=request.workspace, module='shop.product_note',
+                     content_type=ContentType.objects.get_for_model(product), object_id=product.pk)
+        if request.method == 'POST':
+            note = request.data.get('note')
+            if not isinstance(note, str) or not note.strip() or len(note) > 2000:
+                return Response({'note': 'Enter a note of up to 2000 characters.'}, status=400)
+            entry = AuditLog.objects.create(**scope, user=request.user, action='create',
+                                            description=note.strip())
+            return Response({'id': entry.pk, 'description': entry.description, 'created_at': entry.created_at}, status=201)
+        rows = AuditLog.objects.filter(**scope).order_by('-created_at', '-pk').values('id', 'description', 'created_at')
+        page = self.paginate_queryset(rows)
+        return self.get_paginated_response(page) if page is not None else Response(list(rows))
 
     def create(self, request, *args, **kwargs):
         """Create product; require workspace; return 409 on duplicate (workspace, slug, language)."""

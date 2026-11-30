@@ -7,6 +7,8 @@ from decimal import Decimal
 
 from bfg.common.managers import TenantScopedModel
 
+CANCELLATION_AUDIT_KEY = 'fulfillment_cancellation'
+
 
 class Order(TenantScopedModel):
     """Customer order."""
@@ -143,31 +145,7 @@ class Order(TenantScopedModel):
         choices=CANCELLATION_STATE_CHOICES,
         default='none',
     )
-    cancellation_requested_at = models.DateTimeField(null=True, blank=True)
-    cancellation_requested_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='orders_cancellation_requested',
-    )
-    warehouse_stopped_at = models.DateTimeField(null=True, blank=True)
-    warehouse_stopped_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='orders_warehouse_stopped',
-    )
-    carrier_intercepted_at = models.DateTimeField(null=True, blank=True)
     carrier_intercept_reference = models.CharField(max_length=160, blank=True)
-    carrier_intercepted_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='orders_carrier_intercepted',
-    )
     
     # Timestamps
     created_at = models.DateTimeField(_("Created At"), default=timezone.now)
@@ -196,6 +174,58 @@ class Order(TenantScopedModel):
         ]
         # Phase-0 PR-06: keep reverse FK / migration access unscoped.
         base_manager_name = 'all_objects'
+
+    def _cancellation_audit_entry(self, event):
+        """Resolve workflow actor/time from the immutable audit trail."""
+        cache = getattr(self, '_cancellation_audit_entries', None)
+        if cache is None:
+            from django.contrib.contenttypes.models import ContentType
+            from bfg.common.models import AuditLog
+
+            cache = {}
+            logs = AuditLog.objects.filter(
+                workspace=self.workspace,
+                content_type=ContentType.objects.get_for_model(type(self)),
+                object_id=self.pk,
+            ).select_related('user').order_by('created_at', 'pk')
+            for log in logs:
+                payload = (log.changes or {}).get(CANCELLATION_AUDIT_KEY)
+                if isinstance(payload, dict) and payload.get('event'):
+                    cache.setdefault(payload['event'], log)
+            self._cancellation_audit_entries = cache
+        return cache.get(event)
+
+    def _cancellation_audit_time(self, event):
+        log = self._cancellation_audit_entry(event)
+        return log.created_at if log else None
+
+    def _cancellation_audit_user(self, event):
+        log = self._cancellation_audit_entry(event)
+        return log.user if log else None
+
+    @property
+    def cancellation_requested_at(self):
+        return self._cancellation_audit_time('requested')
+
+    @property
+    def cancellation_requested_by(self):
+        return self._cancellation_audit_user('requested')
+
+    @property
+    def warehouse_stopped_at(self):
+        return self._cancellation_audit_time('warehouse_stopped')
+
+    @property
+    def warehouse_stopped_by(self):
+        return self._cancellation_audit_user('warehouse_stopped')
+
+    @property
+    def carrier_intercepted_at(self):
+        return self._cancellation_audit_time('carrier_intercepted')
+
+    @property
+    def carrier_intercepted_by(self):
+        return self._cancellation_audit_user('carrier_intercepted')
     
     def __str__(self):
         return f"Order {self.order_number}"

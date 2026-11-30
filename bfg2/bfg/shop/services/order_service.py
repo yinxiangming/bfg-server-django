@@ -1146,6 +1146,13 @@ class OrderService(BaseService):
             InvalidOrderStatus: If order cannot be cancelled
         """
         self.validate_workspace_access(order)
+        # Serialize cancellation against warehouse handoff. Callers often hold
+        # a stale object from an already-open screen; only this fresh locked row
+        # may decide whether the parcel is still in the building.
+        order = Order.all_objects.select_for_update().get(
+            pk=order.pk,
+            workspace=self.workspace,
+        )
         
         # Check if order can be cancelled
         if order.status in ['delivered', 'cancelled', 'refunded']:
@@ -1154,9 +1161,31 @@ class OrderService(BaseService):
                 f"Order in '{order.status}' status cannot be cancelled"
             )
         
-        order = self.release_stock_reservations(order)
+        from bfg.delivery.custody import carrier_custody_q
+        from bfg.delivery.models import Consignment, FreightState
+
+        active_consignments = Consignment.objects.select_for_update().filter(
+            workspace=self.workspace,
+            orders=order,
+        ).exclude(state__in=[FreightState.CANCELLED.value, FreightState.RETURNED.value])
+        if active_consignments.filter(carrier_custody_q()).distinct().exists():
+            cancellation_state = 'carrier_intercept_required'
+        elif active_consignments.exists() or order.packages.exists():
+            cancellation_state = 'warehouse_stop_requested'
+        else:
+            cancellation_state = 'cancelled_before_fulfillment'
+
+        # A cancellation request is not evidence that physical goods were
+        # stopped.  Keep inventory reserved until the warehouse or carrier
+        # confirms interception; only an untouched order can release now.
+        if cancellation_state == 'cancelled_before_fulfillment':
+            order = self.release_stock_reservations(order)
         old_status = order.status
         order.status = 'cancelled'
+        order.cancellation_reason = reason
+        order.cancellation_state = cancellation_state
+        order.cancellation_requested_at = timezone.now()
+        order.cancellation_requested_by = self.user
         if reason:
             order.admin_note = f"Cancelled: {reason}\n{order.admin_note}"
         order.save()

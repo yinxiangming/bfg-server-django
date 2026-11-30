@@ -469,7 +469,6 @@ class Manifest(models.Model):
     is_closed = models.BooleanField(_("Closed"), default=False)
     
     notes = models.TextField(_("Notes"), blank=True)
-    
     tracking_events = GenericRelation('delivery.TrackingEvent', related_query_name='manifest')
     
     created_at = models.DateTimeField(_("Created At"), default=timezone.now)
@@ -498,6 +497,8 @@ class Consignment(models.Model):
     orders = models.ManyToManyField('shop.Order', related_name='consignments')
     
     consignment_number = models.CharField(_("Consignment Number"), max_length=100, unique=True)
+    idempotency_key = models.CharField(max_length=255, null=True, blank=True)
+    idempotency_fingerprint = models.CharField(max_length=64, blank=True)
     tracking_number = models.CharField(_("Tracking Number"), max_length=100, blank=True)
     
     # Service
@@ -516,6 +517,16 @@ class Consignment(models.Model):
     estimated_delivery = models.DateField(_("Estimated Delivery"), null=True, blank=True)
     actual_delivery = models.DateTimeField(_("Actual Delivery"), null=True, blank=True)
     notes = models.TextField(_("Notes"), blank=True)
+    # The carrier handoff is the irreversible warehouse boundary. Booking a
+    # label is not handoff; until this timestamp the warehouse can still stop it.
+    handed_off_at = models.DateTimeField(null=True, blank=True)
+    handed_off_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='consignments_handed_off',
+    )
     
     tracking_events = GenericRelation('delivery.TrackingEvent', related_query_name='consignment')
     
@@ -531,6 +542,12 @@ class Consignment(models.Model):
             models.Index(fields=['consignment_number']),
             models.Index(fields=['tracking_number']),
             models.Index(fields=['status']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['workspace', 'idempotency_key'],
+                name='delivery_consignment_workspace_idempotency_uniq',
+            ),
         ]
     
     def __str__(self):

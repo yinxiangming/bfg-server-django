@@ -219,3 +219,11 @@ def get_gateway_plugin(gateway: PaymentGateway) -> Optional[BasePaymentGateway]:
     """
     return GatewayLoader.get_plugin(gateway)
 
+
+def gateway_supports_refunds(gateway: PaymentGateway) -> bool:
+    """Whether a registered, active plugin explicitly implements refunds."""
+    if not gateway or not gateway.is_active:
+        return False
+    plugin_class = GatewayLoader.get_plugin_class(gateway.gateway_type)
+    return bool(plugin_class and getattr(plugin_class, 'supports_refunds', False))
+

@@ -604,9 +604,26 @@ class PaymentSerializer(serializers.ModelSerializer):
     """Payment serializer"""
     customer_name = serializers.CharField(source='customer.get_full_name', read_only=True)
     gateway_name = serializers.SerializerMethodField()
+    can_refund_to_original_method = serializers.SerializerMethodField()
+    refundable_amount = serializers.SerializerMethodField()
 
     def get_gateway_name(self, obj):
         return obj.get_gateway_display_name()
+
+    def get_can_refund_to_original_method(self, obj):
+        from bfg.finance.gateways.loader import gateway_supports_refunds
+        return bool(
+            obj.gateway_id
+            and obj.gateway_transaction_id
+            and gateway_supports_refunds(obj.gateway)
+        )
+
+    def get_refundable_amount(self, obj):
+        from django.db.models import Sum
+        reserved = obj.refunds.filter(
+            status__in=['pending', 'processing', 'completed'],
+        ).aggregate(total=Sum('amount'))['total'] or 0
+        return max(obj.amount - reserved, 0)
     currency_code = serializers.CharField(source='currency.code', read_only=True)
     order_id = serializers.IntegerField(source='order.id', read_only=True, allow_null=True)
     order_number = serializers.CharField(source='order.order_number', read_only=True, allow_null=True)
@@ -642,6 +659,7 @@ class PaymentSerializer(serializers.ModelSerializer):
             'invoice', 'order', 'order_id', 'order_number', 'gateway', 'gateway_name',
             'payment_method', 'payment_method_display', 'amount', 'currency', 'currency_code',
             'status', 'gateway_transaction_id',
+            'can_refund_to_original_method', 'refundable_amount',
             'created_at', 'completed_at'
         ]
         read_only_fields = [
@@ -742,11 +760,15 @@ class RefundSerializer(serializers.ModelSerializer):
     class Meta:
         model = Refund
         fields = [
-            'id', 'payment', 'payment_number', 'amount',
+            'id', 'payment', 'payment_number', 'idempotency_key', 'amount',
             'currency_code', 'reason', 'status',
+            'processing_method', 'forwarded_to', 'forwarded_at',
             'gateway_refund_id', 'created_at', 'completed_at'
         ]
-        read_only_fields = ['id', 'status', 'gateway_refund_id', 'created_at', 'completed_at']
+        read_only_fields = [
+            'id', 'idempotency_key', 'status', 'forwarded_at',
+            'gateway_refund_id', 'created_at', 'completed_at',
+        ]
     
     def validate(self, data):
         """Perform shape validation; locked balance checks live in PaymentService."""
@@ -754,7 +776,22 @@ class RefundSerializer(serializers.ModelSerializer):
         amount = data.get('amount')
         if amount is not None and Decimal(str(amount)) <= 0:
             raise serializers.ValidationError({'amount': 'Refund amount must be greater than zero.'})
+        if data.get('processing_method') == 'manual' and not str(data.get('forwarded_to') or '').strip():
+            raise serializers.ValidationError({'forwarded_to': 'Choose who will process the manual refund.'})
         return data
+
+    def validate_payment(self, payment):
+        """Never accept a payment selected from another workspace.
+
+        The default related-field queryset is global. PaymentService performs the
+        same tenant check under a row lock, but rejecting the foreign identifier
+        here avoids exposing its existence and gives callers a stable field error.
+        """
+        request = self.context.get('request')
+        workspace = getattr(request, 'workspace', None) if request else None
+        if workspace is None or payment.workspace_id != workspace.id:
+            raise serializers.ValidationError('Payment does not belong to this workspace.')
+        return payment
 
 
 class TaxRateSerializer(serializers.ModelSerializer):

@@ -936,17 +936,33 @@ class RefundViewSet(viewsets.ModelViewSet):
         """Refund issuance requires payment update permission, not create permission."""
         classes = (
             [IsAuthenticated, CanProcessRefunds]
-            if self.action == 'create'
+            if self.action in {'create', 'complete_manual'}
             else self.permission_classes
         )
         return [permission_class() for permission_class in classes]
     
     def get_queryset(self):
-        return Refund.objects.filter(
+        queryset = Refund.objects.filter(
             payment__workspace=self.request.workspace
         ).select_related(
             'payment__customer', 'payment__currency'
         ).order_by('-created_at')
+        payment_id = self.request.query_params.get('payment')
+        if payment_id:
+            try:
+                queryset = queryset.filter(payment_id=int(payment_id))
+            except (TypeError, ValueError):
+                return queryset.none()
+        order_id = self.request.query_params.get('order')
+        if order_id:
+            try:
+                queryset = queryset.filter(payment__order_id=int(order_id))
+            except (TypeError, ValueError):
+                return queryset.none()
+        idempotency_key = (self.request.query_params.get('idempotency_key') or '').strip()
+        if idempotency_key:
+            queryset = queryset.filter(idempotency_key=idempotency_key)
+        return queryset
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -972,6 +988,8 @@ class RefundViewSet(viewsets.ModelViewSet):
         payment = serializer.validated_data['payment']
         amount = Decimal(str(serializer.validated_data['amount']))
         reason = serializer.validated_data.get('reason', '')
+        processing_method = serializer.validated_data.get('processing_method', 'original_gateway')
+        forwarded_to = serializer.validated_data.get('forwarded_to', '')
         idempotency_key = (self.request.headers.get('Idempotency-Key') or '').strip()
         if not idempotency_key:
             from rest_framework.exceptions import ValidationError
@@ -984,12 +1002,21 @@ class RefundViewSet(viewsets.ModelViewSet):
         )
         
         try:
-            refund = service.create_refund(
-                payment=payment,
-                amount=amount,
-                reason=reason,
-                idempotency_key=idempotency_key,
-            )
+            if processing_method == 'manual':
+                refund = service.create_manual_refund(
+                    payment=payment,
+                    amount=amount,
+                    reason=reason,
+                    idempotency_key=idempotency_key,
+                    forwarded_to=forwarded_to,
+                )
+            else:
+                refund = service.create_refund(
+                    payment=payment,
+                    amount=amount,
+                    reason=reason,
+                    idempotency_key=idempotency_key,
+                )
             serializer.instance = refund
             
             if not getattr(refund, '_idempotent_replay', False):
@@ -1006,6 +1033,24 @@ class RefundViewSet(viewsets.ModelViewSet):
         except Exception as e:
             from rest_framework.exceptions import ValidationError
             raise ValidationError({'detail': str(e)})
+
+    @action(detail=True, methods=['post'], url_path='complete-manual')
+    def complete_manual(self, request, pk=None):
+        """Explicitly confirm money was sent outside the original gateway."""
+        from bfg.finance.services import PaymentService
+
+        refund = self.get_object()
+        if refund.processing_method != 'manual':
+            return Response(
+                {'detail': 'Only manually processed refunds can be completed here.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        service = PaymentService(workspace=request.workspace, user=request.user)
+        refund = service._finalize_confirmed_refund(refund.pk, f'manual-{refund.pk}')
+        if refund.manual_completed_by_id is None:
+            refund.manual_completed_by = request.user
+            refund.save(update_fields=['manual_completed_by'])
+        return Response(self.get_serializer(refund).data)
 
 
 class TaxRateViewSet(viewsets.ModelViewSet):

@@ -87,6 +87,8 @@ class ProductCategoryViewSet(viewsets.ModelViewSet):
         if self.request.query_params.get('tree', '').lower() == 'true':
             listed = listed.filter(parent__isnull=True)
 
+        if term := self.request.query_params.get('search'):
+            listed = listed.filter(name__icontains=term)
         return listed
     
     def list(self, request, *args, **kwargs):
@@ -186,7 +188,10 @@ def _filter_products_queryset(queryset, request):
             | Q(barcode__icontains=search)
             | Q(variants__sku__icontains=search)
         ).distinct()
-    return queryset.order_by('-is_featured', '-created_at')
+    ordering = request.query_params.get('ordering')
+    if ordering in ('price', '-price', 'name', '-created_at'):
+        return queryset.order_by(ordering, 'pk')
+    return queryset.order_by('-is_featured', '-created_at', 'pk')
 
 
 class ProductViewSet(viewsets.ReadOnlyModelViewSet):

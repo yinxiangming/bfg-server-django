@@ -278,7 +278,8 @@ class ConsignmentListSerializer(serializers.ModelSerializer):
     carrier_name = serializers.CharField(source='service.carrier.name', read_only=True)
     status_name = serializers.CharField(source='status.name', read_only=True)
     package_count = serializers.SerializerMethodField()
-    state = serializers.CharField()  # Serialize as string, not Enum
+    state = serializers.CharField(read_only=True)  # State changes use the locked action.
+    carrier_custody = serializers.SerializerMethodField()
     
     class Meta:
         model = Consignment
@@ -286,14 +287,23 @@ class ConsignmentListSerializer(serializers.ModelSerializer):
             'id', 'consignment_number', 'tracking_number',
             'service', 'service_name', 'carrier_name',
             'state', 'status', 'status_name', 'package_count',
+            'handed_off_at', 'handed_off_by',
+            'carrier_custody',
             'ship_date', 'estimated_delivery', 'actual_delivery',
             'created_at'
         ]
-        read_only_fields = ['id', 'consignment_number', 'created_at']
+        read_only_fields = [
+            'id', 'consignment_number', 'state', 'status',
+            'handed_off_at', 'handed_off_by', 'created_at',
+        ]
     
     def get_package_count(self, obj):
         """Get package count"""
         return obj.packages.count()
+
+    def get_carrier_custody(self, obj):
+        from bfg.delivery.custody import consignment_indicates_custody
+        return consignment_indicates_custody(obj)
     
     def to_representation(self, instance):
         """Convert state to string for JSON serialization"""
@@ -367,6 +377,7 @@ class ConsignmentDetailSerializer(serializers.ModelSerializer):
     packages = PackageSerializer(many=True, read_only=True)
     tracking_events = TrackingEventSerializer(many=True, read_only=True)
     order_ids = serializers.SerializerMethodField()
+    carrier_custody = serializers.SerializerMethodField()
     
     class Meta:
         model = Consignment
@@ -377,13 +388,22 @@ class ConsignmentDetailSerializer(serializers.ModelSerializer):
             'state', 'status', 'status_name',
             'ship_date', 'estimated_delivery', 'actual_delivery',
             'packages', 'tracking_events', 'order_ids',
+            'handed_off_at', 'handed_off_by',
+            'carrier_custody',
             'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'consignment_number', 'created_at', 'updated_at']
+        read_only_fields = [
+            'id', 'consignment_number', 'state', 'status',
+            'handed_off_at', 'handed_off_by', 'created_at', 'updated_at',
+        ]
     
     def get_order_ids(self, obj):
         """Get linked order IDs"""
         return list(obj.orders.values_list('id', flat=True))
+
+    def get_carrier_custody(self, obj):
+        from bfg.delivery.custody import consignment_indicates_custody
+        return consignment_indicates_custody(obj)
 
 
 class ManifestListSerializer(serializers.ModelSerializer):

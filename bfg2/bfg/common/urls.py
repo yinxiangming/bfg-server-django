@@ -62,6 +62,7 @@ urlpatterns = [
     path('me/support-options/', MeSupportOptionsView.as_view(), name='me-support-options'),
     path('me/change-password/', MeViewSet.as_view({'post': 'change_password'}), name='me-change-password'),
     path('me/reset-password/', MeViewSet.as_view({'post': 'reset_password'}), name='me-reset-password'),
+    path('me/change-email/', MeViewSet.as_view({'post': 'change_email'}), name='me-change-email'),
     path('me/avatar/', MeViewSet.as_view({'post': 'avatar_upload'}), name='me-avatar'),
     # Me API singleton endpoints (must come before router to avoid conflicts)
     path('me/settings/', MeSettingsViewSet.as_view({'get': 'retrieve', 'put': 'update', 'patch': 'partial_update'}), name='me-settings-detail'),

@@ -10,11 +10,13 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.exceptions import ValidationError
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.views import APIView
 from rest_framework.throttling import AnonRateThrottle
 from django.db import models
 from django.db.models import Q
 from django.shortcuts import get_object_or_404 as django_get_object_or_404
+from django.utils import timezone
 
 from bfg.core.permissions import IsWorkspaceAdmin, IsWorkspaceStaff, StaffReadAdminWrite
 from bfg.web.models import (
@@ -1455,6 +1457,12 @@ class FeedbackView(APIView):
         return Response(payload, status=status.HTTP_201_CREATED)
 
 
+class BookingPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
 class BookingTimeSlotViewSet(viewsets.ModelViewSet):
     """
     Booking time slot management.
@@ -1464,6 +1472,7 @@ class BookingTimeSlotViewSet(viewsets.ModelViewSet):
 
     serializer_class = BookingTimeSlotSerializer
     permission_classes = [IsAuthenticated, IsWorkspaceStaff]
+    pagination_class = BookingPagination
 
     def get_queryset(self):
         workspace = get_workspace(self.request)
@@ -1477,6 +1486,13 @@ class BookingTimeSlotViewSet(viewsets.ModelViewSet):
         if date:
             qs = qs.filter(date=date)
 
+        date_from = self.request.query_params.get('date_from')
+        if date_from:
+            qs = qs.filter(date__gte=date_from)
+        date_to = self.request.query_params.get('date_to')
+        if date_to:
+            qs = qs.filter(date__lte=date_to)
+
         is_active = self.request.query_params.get('is_active')
         if is_active is not None:
             if str(is_active).lower() in ['true', '1', 'yes']:
@@ -1489,6 +1505,20 @@ class BookingTimeSlotViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         workspace = get_workspace(self.request)
         serializer.save(workspace=workspace)
+
+    @action(detail=False, methods=['post'], url_path='bulk')
+    def bulk_create(self, request):
+        """Create up to 100 explicitly reviewed slots in one atomic request."""
+        from django.db import transaction
+
+        rows = request.data.get('slots') if isinstance(request.data, dict) else None
+        if not isinstance(rows, list) or not rows or len(rows) > 100:
+            raise ValidationError({'slots': 'Provide between 1 and 100 time slots.'})
+        serializer = self.get_serializer(data=rows, many=True)
+        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            serializer.save(workspace=get_workspace(request))
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
 
     @action(detail=False, methods=['get'], permission_classes=[AllowAny])
     def available(self, request):
@@ -1525,6 +1555,7 @@ class BookingViewSet(viewsets.ModelViewSet):
     """
 
     serializer_class = BookingSerializer
+    pagination_class = BookingPagination
 
     def get_permissions(self):
         if self.action in ('create', 'my'):
@@ -1548,6 +1579,22 @@ class BookingViewSet(viewsets.ModelViewSet):
         customer_id = self.request.query_params.get('customer')
         if customer_id:
             qs = qs.filter(customer_id=customer_id)
+
+        date = self.request.query_params.get('date')
+        if date:
+            qs = qs.filter(timeslot__date=date)
+        date_from = self.request.query_params.get('date_from')
+        if date_from:
+            qs = qs.filter(timeslot__date__gte=date_from)
+        date_to = self.request.query_params.get('date_to')
+        if date_to:
+            qs = qs.filter(timeslot__date__lte=date_to)
+        search = (self.request.query_params.get('search') or '').strip()
+        if search:
+            qs = qs.filter(
+                Q(name__icontains=search) | Q(email__icontains=search) |
+                Q(phone__icontains=search) | Q(customer__user__email__icontains=search)
+            ).distinct()
 
         return qs.order_by('-created_at')
 
@@ -1645,6 +1692,35 @@ class BookingViewSet(viewsets.ModelViewSet):
             'user': request.user if request.user.is_authenticated else None,
             'data': {'booking': booking, 'old_status': old_status, 'new_status': 'confirmed'},
         })
+        return Response(BookingSerializer(booking).data)
+
+    @action(detail=True, methods=['post'], url_path='propose-reschedule')
+    def propose_reschedule(self, request, pk=None):
+        """Record a staff-proposed replacement slot without silently moving the booking."""
+        booking = self.get_object()
+        timeslot_id = request.data.get('timeslot')
+        if not timeslot_id:
+            raise ValidationError({'timeslot': 'This field is required.'})
+        proposed = BookingTimeSlot.objects.filter(
+            pk=timeslot_id,
+            workspace=get_workspace(request),
+            is_active=True,
+        ).first()
+        if not proposed:
+            raise ValidationError({'timeslot': 'Available time slot not found in this workspace.'})
+        if proposed.current_bookings >= proposed.max_bookings:
+            raise ValidationError({'timeslot': 'Selected time slot is fully booked.'})
+        metadata = dict(booking.metadata or {})
+        metadata['reschedule_proposal'] = {
+            'timeslot': proposed.id,
+            'date': proposed.date.isoformat(),
+            'start_time': proposed.start_time.isoformat(),
+            'end_time': proposed.end_time.isoformat(),
+            'proposed_at': timezone.now().isoformat(),
+            'proposed_by': getattr(request.user, 'id', None),
+        }
+        booking.metadata = metadata
+        booking.save(update_fields=['metadata', 'updated_at'])
         return Response(BookingSerializer(booking).data)
 
     @action(detail=True, methods=['post'], url_path='cancel', permission_classes=[AllowAny])

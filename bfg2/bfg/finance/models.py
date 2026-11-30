@@ -609,12 +609,31 @@ class Refund(models.Model):
         ('completed', _('Completed')),
         ('failed', _('Failed')),
     )
+    PROCESSING_METHOD_CHOICES = (
+        ('original_gateway', _('Original payment method')),
+        ('manual', _('Manual processing')),
+    )
     
     payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name='refunds')
     idempotency_key = models.CharField(max_length=255)
     
     amount = models.DecimalField(_("Amount"), max_digits=10, decimal_places=2)
     reason = models.TextField(_("Reason"), blank=True)
+    processing_method = models.CharField(
+        _("Processing Method"),
+        max_length=24,
+        choices=PROCESSING_METHOD_CHOICES,
+        default='original_gateway',
+    )
+    forwarded_to = models.CharField(_("Forwarded To"), max_length=255, blank=True)
+    forwarded_at = models.DateTimeField(null=True, blank=True)
+    manual_completed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='manual_refunds_completed',
+    )
     
     status = models.CharField(_("Status"), max_length=20, choices=STATUS_CHOICES, default='pending')
     

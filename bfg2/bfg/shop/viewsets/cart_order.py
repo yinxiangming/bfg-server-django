@@ -4,6 +4,7 @@ Cart and Order ViewSets
 from datetime import date, timedelta
 
 from django.contrib.contenttypes.models import ContentType
+from django.db import models, transaction
 from django.db.models import Count, Exists, OuterRef, Sum
 from django.db.models.functions import TruncDate
 from django.utils import timezone
@@ -12,14 +13,14 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 
-from bfg.core.permissions import IsWorkspaceStaff, CanManagePayments
+from bfg.core.permissions import IsWorkspaceAdmin, IsWorkspaceStaff, CanManagePayments
 from bfg.core.read_only import exempt_from_read_only
 from rest_framework.exceptions import PermissionDenied, ValidationError as APIValidationError
 from decimal import Decimal
 
 from bfg.common.models import Customer, Address, MediaLink
 from bfg.shop.models import Cart, CartItem, Order, OrderItem, Product, ProductVariant, Store
-from bfg.delivery.models import PackageTemplate
+from bfg.delivery.models import Consignment, FreightState, PackageTemplate
 from bfg.delivery.models import Package
 from bfg.shop.serializers import (
     CartSerializer, OrderListSerializer, OrderDetailSerializer, OrderCreateSerializer,
@@ -403,7 +404,10 @@ class OrderViewSet(viewsets.ModelViewSet):
         """Return appropriate serializer"""
         if self.action == 'create':
             return OrderCreateSerializer
-        if self.action in ('retrieve', 'update_items', 'mark_paid', 'refund', 'cancel'):
+        if self.action in (
+            'retrieve', 'update_items', 'mark_paid', 'refund', 'cancel',
+            'confirm_warehouse_stop',
+        ):
             return OrderDetailSerializer
         return OrderListSerializer
     
@@ -453,6 +457,20 @@ class OrderViewSet(viewsets.ModelViewSet):
         ).exists()
         
         if is_staff:
+            fulfillment_queue = (self.request.query_params.get('fulfillment_queue') or '').lower()
+            if fulfillment_queue in ('1', 'true', 'yes'):
+                any_package = Package.objects.filter(order=OuterRef('pk'))
+                unfulfilled_package = any_package.filter(consignment__isnull=True)
+                queryset = queryset.filter(
+                    payment_status='paid',
+                    fulfillment_method='shipping',
+                    status__in=['pending', 'processing'],
+                ).annotate(
+                    has_any_package=Exists(any_package),
+                    has_unfulfilled_package=Exists(unfulfilled_package),
+                ).filter(
+                    models.Q(has_any_package=False) | models.Q(has_unfulfilled_package=True)
+                )
             status_filter = self.request.query_params.get('status')
             if status_filter:
                 queryset = queryset.filter(status=status_filter)
@@ -470,6 +488,14 @@ class OrderViewSet(viewsets.ModelViewSet):
                 try:
                     queryset = queryset.filter(store_id=int(store_id))
                 except (ValueError, TypeError):
+                    pass
+            customer_id = self.request.query_params.get('customer')
+            if customer_id:
+                try:
+                    queryset = queryset.filter(customer_id=int(customer_id))
+                except (ValueError, TypeError):
+                    # Match the other numeric staff filters: malformed values do
+                    # not broaden tenant scope or turn into a server error.
                     pass
             created_after = self.request.query_params.get('created_after')
             if created_after:
@@ -494,6 +520,7 @@ class OrderViewSet(viewsets.ModelViewSet):
                 from django.db.models import Q
                 queryset = queryset.filter(
                     Q(order_number__icontains=search) |
+                    Q(customer__user__username__icontains=search) |
                     Q(customer__user__email__icontains=search) |
                     Q(customer__customer_number__icontains=search) |
                     Q(customer__user__first_name__icontains=search) |
@@ -511,7 +538,59 @@ class OrderViewSet(viewsets.ModelViewSet):
             else:
                 return Order.objects.none()
         
-        return queryset.order_by('-created_at')
+        ordering = self.request.query_params.get('ordering') or '-created_at'
+        allowed_ordering = {
+            'created_at', '-created_at', 'total', '-total',
+            'order_number', '-order_number', 'status', '-status',
+        }
+        if ordering not in allowed_ordering:
+            ordering = '-created_at'
+        return queryset.order_by(ordering)
+
+    @action(detail=False, methods=['get', 'post'], url_path='cancellation-reasons')
+    def cancellation_reasons(self, request):
+        """Cancellation templates maintained in the BFG Store settings JSON."""
+        defaults = [
+            'Customer requested cancellation',
+            'Duplicate order',
+            'Incorrect delivery details',
+            'Item unavailable',
+            'Payment issue',
+        ]
+        store_id = request.data.get('store') if request.method == 'POST' else request.query_params.get('store')
+        stores = Store.objects.filter(workspace=request.workspace, is_active=True)
+        if store_id:
+            try:
+                stores = stores.filter(pk=int(store_id))
+            except (TypeError, ValueError):
+                stores = stores.none()
+        store = stores.order_by('id').first()
+        if not store:
+            return Response({'detail': 'Store not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        settings = dict(store.settings or {})
+        custom = [
+            str(item).strip() for item in settings.get('cancellation_reasons', [])
+            if str(item).strip()
+        ]
+        if request.method == 'POST':
+            if not IsWorkspaceAdmin().has_permission(request, self):
+                raise PermissionDenied('Store settings administrator permission is required.')
+            reason = str(request.data.get('reason') or '').strip()
+            if not reason:
+                return Response({'reason': 'Reason is required'}, status=status.HTTP_400_BAD_REQUEST)
+            if len(reason) > 160:
+                return Response({'reason': 'Reason cannot exceed 160 characters'}, status=status.HTTP_400_BAD_REQUEST)
+            if reason not in defaults and reason not in custom:
+                custom.append(reason)
+                settings['cancellation_reasons'] = custom
+                store.settings = settings
+                store.save(update_fields=['settings', 'updated_at'])
+
+        return Response({
+            'store': store.id,
+            'reasons': defaults + [item for item in custom if item not in defaults],
+        })
 
     @action(detail=False, methods=['get'], url_path='dashboard-stats')
     def dashboard_stats(self, request):
@@ -720,6 +799,7 @@ class OrderViewSet(viewsets.ModelViewSet):
     # what is owed.
     @exempt_from_read_only(when=order_in_url_is_paid)
     @action(detail=True, methods=['post'])
+    @transaction.atomic
     def update_status(self, request, pk=None):
         """Update order status (staff only)"""
         if not getattr(request, 'is_staff_member', False):
@@ -728,13 +808,18 @@ class OrderViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_403_FORBIDDEN
             )
         
-        order = self.get_object()
+        order = Order.objects.select_for_update().get(pk=pk, workspace=request.workspace)
         new_status = request.data.get('status')
         
         if not new_status:
             return Response(
                 {'detail': 'Status is required'},
                 status=status.HTTP_400_BAD_REQUEST
+            )
+        if order.status == 'cancelled' and new_status != 'cancelled':
+            return Response(
+                {'detail': 'Fulfillment is stopped because the order was cancelled.'},
+                status=status.HTTP_409_CONFLICT,
             )
         
         service = OrderService(
@@ -985,6 +1070,173 @@ class OrderViewSet(viewsets.ModelViewSet):
         order = service.cancel_order(order, reason)
         serializer = self.get_serializer(order)
         return Response(serializer.data)
+
+    @transaction.atomic
+    @action(detail=True, methods=['post'], url_path='confirm-warehouse-stop')
+    def confirm_warehouse_stop(self, request, pk=None):
+        """Warehouse confirms the cancelled parcel was physically intercepted."""
+        from bfg.delivery.custody import carrier_custody_q
+        from bfg.delivery.permissions import can_update_consignments
+
+        if not can_update_consignments(request):
+            return Response(
+                {'detail': 'Warehouse fulfillment permission is required.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        order = Order.objects.select_for_update().get(
+            pk=pk,
+            workspace=request.workspace,
+        )
+        active = Consignment.objects.select_for_update().filter(
+            workspace=request.workspace,
+            orders=order,
+        ).exclude(state__in=[FreightState.CANCELLED.value, FreightState.RETURNED.value])
+        if active.filter(carrier_custody_q()).distinct().exists():
+            order.cancellation_state = 'carrier_intercept_required'
+            order.save(update_fields=['cancellation_state', 'updated_at'])
+            return Response(
+                {'detail': 'The parcel was already handed to the carrier.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if order.status != 'cancelled' or order.cancellation_state != 'warehouse_stop_requested':
+            return Response(
+                {'detail': 'This order is not waiting for warehouse stop confirmation.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        order.cancellation_state = 'warehouse_stopped'
+        order.warehouse_stopped_at = timezone.now()
+        order.warehouse_stopped_by = request.user
+        service = OrderService(workspace=request.workspace, user=request.user)
+        service.release_stock_reservations(order)
+        order.save(update_fields=[
+            'cancellation_state', 'warehouse_stopped_at', 'warehouse_stopped_by', 'updated_at',
+        ])
+        return Response(self.get_serializer(order).data)
+
+    @transaction.atomic
+    @action(detail=True, methods=['post'], url_path='carrier-intercept-followup')
+    def carrier_intercept_followup(self, request, pk=None):
+        """Open one real internal after-sales case for carrier interception."""
+        from bfg.support.models import SupportTicket, TicketAssignment
+
+        order = Order.objects.select_for_update().get(pk=pk, workspace=request.workspace)
+        if order.status != 'cancelled' or order.cancellation_state != 'carrier_intercept_required':
+            return Response(
+                {'detail': 'This order is not waiting for carrier interception.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        subject = f'Carrier intercept · #{order.order_number}'
+        ticket = SupportTicket.objects.filter(
+            workspace=request.workspace,
+            related_order=order,
+            subject=subject,
+            status__in=['new', 'open', 'pending', 'on_hold'],
+        ).order_by('id').first()
+        created = False
+        if ticket is None:
+            consignments = list(order.consignments.exclude(
+                state__in=[FreightState.RETURNED.value],
+            ).values('consignment_number', 'tracking_number'))
+            shipment_lines = [
+                f"{item['consignment_number']} / {item['tracking_number'] or 'no tracking number'}"
+                for item in consignments
+            ]
+            ticket = SupportTicket.objects.create(
+                workspace=request.workspace,
+                customer=order.customer,
+                ticket_number=SupportTicket.next_ticket_number(request.workspace),
+                subject=subject,
+                description=(
+                    f'Order #{order.order_number} was cancelled after carrier custody.\n'
+                    f'Cancellation reason: {order.cancellation_reason or "Not recorded"}\n'
+                    'Request interception with the carrier and record the provider confirmation reference in the order.\n'
+                    f'Shipments:\n' + ('\n'.join(shipment_lines) or 'No shipment row found')
+                ),
+                related_order=order,
+                status='open',
+                channel='web',
+                assigned_to=request.user,
+            )
+            TicketAssignment.objects.create(
+                ticket=ticket,
+                assigned_to=request.user,
+                assigned_by=request.user,
+                reason='Carrier interception follow-up opened from the merchant order workflow.',
+            )
+            created = True
+        return Response({
+            'id': ticket.id,
+            'ticket_number': ticket.ticket_number,
+            'status': ticket.status,
+            'created': created,
+        }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+    @transaction.atomic
+    @action(detail=True, methods=['post'], url_path='confirm-carrier-intercept')
+    def confirm_carrier_intercept(self, request, pk=None):
+        """Record a provider's real confirmation, then release held stock."""
+        from bfg.delivery.permissions import can_update_consignments
+        from bfg.support.models import SupportTicket, SupportTicketMessage
+
+        if not can_update_consignments(request):
+            return Response(
+                {'detail': 'Warehouse fulfillment permission is required.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        reference = str(request.data.get('reference') or '').strip()
+        if len(reference) < 3 or len(reference) > 160:
+            return Response(
+                {'reference': 'Enter the carrier confirmation reference (3–160 characters).'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        order = Order.objects.select_for_update().get(pk=pk, workspace=request.workspace)
+        # Lock consignments after the order to preserve the cancellation/handoff lock order.
+        list(Consignment.objects.select_for_update().filter(workspace=request.workspace, orders=order))
+        if order.cancellation_state == 'carrier_intercepted':
+            if order.carrier_intercept_reference == reference:
+                return Response(self.get_serializer(order).data)
+            return Response(
+                {'detail': 'Carrier interception was already confirmed with a different reference.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if order.status != 'cancelled' or order.cancellation_state != 'carrier_intercept_required':
+            return Response(
+                {'detail': 'This order is not waiting for carrier interception.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        tickets = SupportTicket.objects.select_for_update().filter(
+            workspace=request.workspace,
+            related_order=order,
+            subject=f'Carrier intercept · #{order.order_number}',
+            status__in=['new', 'open', 'pending', 'on_hold'],
+        )
+        if not tickets.exists():
+            return Response(
+                {'detail': 'Create the carrier interception follow-up case first.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        service = OrderService(workspace=request.workspace, user=request.user)
+        service.release_stock_reservations(order)
+        order.cancellation_state = 'carrier_intercepted'
+        order.carrier_intercept_reference = reference
+        order.carrier_intercepted_at = timezone.now()
+        order.carrier_intercepted_by = request.user
+        order.save(update_fields=[
+            'cancellation_state', 'carrier_intercept_reference',
+            'carrier_intercepted_at', 'carrier_intercepted_by', 'updated_at',
+        ])
+        for ticket in tickets:
+            SupportTicketMessage.objects.create(
+                ticket=ticket,
+                is_staff_reply=True,
+                sender=request.user,
+                is_internal=True,
+                message=f'Carrier interception confirmed. Provider reference: {reference}',
+            )
+            ticket.status = 'resolved'
+            ticket.resolved_at = timezone.now()
+            ticket.save(update_fields=['status', 'resolved_at', 'updated_at'])
+        return Response(self.get_serializer(order).data)
     
     @action(detail=True, methods=['post'])
     def update_items(self, request, pk=None):
@@ -1131,6 +1383,7 @@ class OrderPackageViewSet(viewsets.ModelViewSet):
         headers = self.get_success_headers(detail_serializer.data)
         return Response(detail_serializer.data, status=status.HTTP_201_CREATED, headers=headers)
     
+    @transaction.atomic
     def perform_create(self, serializer):
         """Create package for order"""
         import random
@@ -1144,10 +1397,13 @@ class OrderPackageViewSet(viewsets.ModelViewSet):
             from rest_framework.exceptions import ValidationError
             raise ValidationError({'order': 'This field is required.'})
         
-        order = Order.objects.get(
+        order = Order.objects.select_for_update().get(
             id=order_id,
             workspace=self.request.workspace
         )
+        if order.status in {'cancelled', 'refunded', 'delivered'}:
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError({'order': 'Fulfillment is stopped for this order.'})
         
         # Generate package number if not provided
         package_number = self.request.data.get('package_number')
@@ -1198,6 +1454,38 @@ class OrderPackageViewSet(viewsets.ModelViewSet):
             'user': self.request.user,
             'data': {'order': order, 'package': package}
         })
+
+    @action(detail=True, methods=['post'], url_path='photos')
+    def photos(self, request, pk=None):
+        """Attach an already uploaded workspace image to this physical package."""
+        from bfg.common.models import Media, MediaLink
+
+        package = self.get_object()
+        media_id = request.data.get('media_id')
+        try:
+            media = Media.objects.get(
+                pk=int(media_id),
+                workspace=request.workspace,
+                media_type='image',
+            )
+        except (Media.DoesNotExist, TypeError, ValueError):
+            return Response({'detail': 'Image not found'}, status=status.HTTP_404_NOT_FOUND)
+        media.is_sensitive = True
+        media.alt_text = 'package_photo'
+        media.save(update_fields=['is_sensitive', 'alt_text', 'updated_at'])
+        link, _ = MediaLink.objects.get_or_create(
+            media=media,
+            content_type=ContentType.objects.get_for_model(package),
+            object_id=package.pk,
+            defaults={'description': 'package_photo'},
+        )
+        if link.description != 'package_photo':
+            link.description = 'package_photo'
+            link.save(update_fields=['description', 'updated_at'])
+        return Response(
+            OrderPackageSerializer(package, context={'request': request}).data,
+            status=status.HTTP_201_CREATED,
+        )
     
     def destroy(self, request, *args, **kwargs):
         """Delete package with audit log"""

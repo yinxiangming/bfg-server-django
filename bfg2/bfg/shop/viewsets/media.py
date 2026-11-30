@@ -95,6 +95,38 @@ class MediaViewSet(viewsets.ModelViewSet):
                 raise serializers.ValidationError({'folder': str(exc)})
         serializer.save(workspace=self.request.workspace)
     
+    @action(detail=False, methods=['post'], url_path='upload-image')
+    def upload_image(self, request):
+        """Upload a validated image into the active workspace's media library."""
+        image = serializers.ImageField().run_validation(request.FILES.get('file'))
+        folder = (request.data.get('folder') or '').strip()
+        if folder:
+            try:
+                _validated_folder_name(folder)
+            except ValueError as exc:
+                raise serializers.ValidationError({'folder': str(exc)})
+        if folder == 'package-photos':
+            import uuid
+            from bfg.common.storage import store_sensitive_file
+
+            suffix = (image.name or '').rsplit('.', 1)
+            extension = suffix[1].lower() if len(suffix) == 2 and len(suffix[1]) <= 8 else 'jpg'
+            key = f"media/{request.workspace.id}/package-photos/{uuid.uuid4().hex}.{extension}"
+            media = Media(
+                workspace=request.workspace,
+                media_type='image',
+                uploaded_by=request.user,
+                is_sensitive=True,
+                alt_text='package_photo',
+            )
+            media.file.name = store_sensitive_file(key, image)
+            media.save()
+        else:
+            media = Media(workspace=request.workspace, file=image, media_type='image', uploaded_by=request.user)
+            media._upload_folder = folder
+            media.save()
+        return Response(self.get_serializer(media).data, status=status.HTTP_201_CREATED)
+
     @action(detail=False, methods=['get'])
     def folders(self, request):
         """List all folders for the current workspace"""

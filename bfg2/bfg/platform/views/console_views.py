@@ -195,7 +195,18 @@ class ConsoleWorkspaceViewSet(viewsets.GenericViewSet):
         same name. See ``console_billing.invoice_history`` for what each status
         means and for the rule the flag is worked out by.
         """
-        return Response(console_billing.invoice_history(self.get_object()))
+        workspace = self.get_object()
+        if not any(key in request.query_params for key in ('page', 'page_size', 'number')):
+            return Response(console_billing.invoice_history(workspace))
+        invoices = console_billing.workspace_invoices(workspace)
+        if 'number' in request.query_params:
+            return Response([console_billing.invoice_entry(row) for row in
+                             invoices.filter(invoice_number=request.query_params['number'])])
+        from rest_framework.pagination import PageNumberPagination
+        paginator = PageNumberPagination()
+        paginator.page_size = 10
+        rows = paginator.paginate_queryset(invoices, request, view=self)
+        return paginator.get_paginated_response([console_billing.invoice_entry(row) for row in rows])
 
     # Read-only exemption: this is how a workspace settles what it owes, and
     # settling it is what ends read-only mode. Refusing it would leave a lapsed

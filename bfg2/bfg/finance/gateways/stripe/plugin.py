@@ -46,6 +46,7 @@ class StripeGateway(BasePaymentGateway):
     gateway_type = 'stripe'
     display_name = 'Stripe'
     supported_methods = ['card']
+    supports_refunds = True
     # Stripe Elements/card not typically used in WeChat mini-program; use wechat gateway for mp
     supported_clients = ['web', 'android', 'ios']
     

@@ -334,7 +334,8 @@ def test_gateway_success_is_reused_when_local_refund_finalization_retries(monkey
     service = PaymentService(workspace=workspace, user=user)
     payment = service.create_payment(customer, Decimal('10.00'), currency, gateway)
     payment.status = 'completed'
-    payment.save(update_fields=['status'])
+    payment.gateway_transaction_id = 'pi_refund_finalize_retry'
+    payment.save(update_fields=['status', 'gateway_transaction_id'])
     calls = {'gateway': 0}
 
     def refund_success(*_args, **_kwargs):
@@ -397,7 +398,8 @@ def test_unknown_refund_outcome_retries_the_same_attempt(monkeypatch):
     service = PaymentService(workspace=workspace, user=user)
     payment = service.create_payment(customer, Decimal('10.00'), currency, gateway)
     payment.status = 'completed'
-    payment.save(update_fields=['status'])
+    payment.gateway_transaction_id = 'pi_refund_unknown_retry'
+    payment.save(update_fields=['status', 'gateway_transaction_id'])
     seen_attempts = []
 
     def flaky_gateway(_gateway, _payment, refund):

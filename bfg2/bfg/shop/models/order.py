@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 from django.db import models
+from django.conf import settings
 from django.utils.translation import gettext_lazy as _
 from django.utils import timezone
 from decimal import Decimal
@@ -28,6 +29,15 @@ class Order(TenantScopedModel):
         ('paid', _('Paid')),
         ('failed', _('Failed')),
         ('refunded', _('Refunded')),
+    )
+
+    CANCELLATION_STATE_CHOICES = (
+        ('none', _('Not cancelled')),
+        ('cancelled_before_fulfillment', _('Cancelled before fulfillment')),
+        ('warehouse_stop_requested', _('Waiting for warehouse stop confirmation')),
+        ('warehouse_stopped', _('Stopped by warehouse')),
+        ('carrier_intercept_required', _('Carrier intercept required')),
+        ('carrier_intercepted', _('Carrier interception confirmed')),
     )
     
     workspace = models.ForeignKey('common.Workspace', on_delete=models.CASCADE, related_name='orders')
@@ -122,6 +132,42 @@ class Order(TenantScopedModel):
     # Notes
     customer_note = models.TextField(_("Customer Note"), blank=True)
     admin_note = models.TextField(_("Admin Note"), blank=True)
+
+    # Cancellation is also a fulfillment hold. The explicit state is what lets
+    # customer service distinguish "asked the warehouse" from "physically
+    # stopped", while every execution endpoint can reject stale open screens.
+    cancellation_reason = models.TextField(_("Cancellation Reason"), blank=True)
+    cancellation_state = models.CharField(
+        _("Cancellation Fulfillment State"),
+        max_length=40,
+        choices=CANCELLATION_STATE_CHOICES,
+        default='none',
+    )
+    cancellation_requested_at = models.DateTimeField(null=True, blank=True)
+    cancellation_requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='orders_cancellation_requested',
+    )
+    warehouse_stopped_at = models.DateTimeField(null=True, blank=True)
+    warehouse_stopped_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='orders_warehouse_stopped',
+    )
+    carrier_intercepted_at = models.DateTimeField(null=True, blank=True)
+    carrier_intercept_reference = models.CharField(max_length=160, blank=True)
+    carrier_intercepted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='orders_carrier_intercepted',
+    )
     
     # Timestamps
     created_at = models.DateTimeField(_("Created At"), default=timezone.now)

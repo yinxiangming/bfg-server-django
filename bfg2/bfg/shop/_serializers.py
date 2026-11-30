@@ -362,14 +362,21 @@ class StoreSerializer(serializers.ModelSerializer):
         required=False,
         help_text="List of warehouse IDs to associate with this store"
     )
+    cancellation_reasons = serializers.ListField(
+        child=serializers.CharField(max_length=160),
+        required=False,
+        write_only=True,
+    )
     
     class Meta:
         model = Store
-        fields = ['id', 'workspace', 'name', 'code', 'description', 'warehouses', 'warehouse_ids', 'is_active', 'created_at', 'updated_at']
+        fields = ['id', 'workspace', 'name', 'code', 'description', 'warehouses', 'warehouse_ids', 'cancellation_reasons', 'is_active', 'created_at', 'updated_at']
         read_only_fields = ['id', 'workspace', 'created_at', 'updated_at']
     
     def create(self, validated_data):
         warehouse_ids = validated_data.pop('warehouse_ids', [])
+        cancellation_reasons = validated_data.pop('cancellation_reasons', [])
+        validated_data['settings'] = {'cancellation_reasons': cancellation_reasons}
         store = Store.objects.create(**validated_data)
         if warehouse_ids:
             from bfg.delivery.models import Warehouse
@@ -379,11 +386,17 @@ class StoreSerializer(serializers.ModelSerializer):
     
     def update(self, instance, validated_data):
         warehouse_ids = validated_data.pop('warehouse_ids', None)
+        cancellation_reasons = validated_data.pop('cancellation_reasons', None)
         
         # Update basic fields
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         instance.save()
+        if cancellation_reasons is not None:
+            settings = dict(instance.settings or {})
+            settings['cancellation_reasons'] = list(dict.fromkeys(cancellation_reasons))
+            instance.settings = settings
+            instance.save(update_fields=['settings', 'updated_at'])
         
         # Update warehouses if provided
         if warehouse_ids is not None:
@@ -392,6 +405,15 @@ class StoreSerializer(serializers.ModelSerializer):
             instance.warehouses.set(warehouses)
         
         return instance
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data['cancellation_reasons'] = [
+            str(reason).strip()
+            for reason in (instance.settings or {}).get('cancellation_reasons', [])
+            if str(reason).strip()
+        ]
+        return data
 
 
 # ============================================================================
@@ -635,6 +657,7 @@ class OrderListSerializer(serializers.ModelSerializer):
     # caller of this serializer working, one query at a time.
     has_payment_proof = serializers.SerializerMethodField()
     created_at = serializers.DateTimeField(format='%Y-%m-%dT%H:%M:%S', read_only=True)
+    currency_code = serializers.SerializerMethodField()
     
     class Meta:
         model = Order
@@ -644,7 +667,8 @@ class OrderListSerializer(serializers.ModelSerializer):
             'status', 'payment_status', 'fulfillment_method',
             'pickup_point', 'pickup_point_name', 'pickup_code',
             'has_payment_proof',
-            'total', 'item_count', 'items', 'customer_note', 'packages_count', 'created_at'
+            'total', 'currency_code', 'item_count', 'items', 'customer_note', 'packages_count',
+            'cancellation_state', 'created_at'
         ]
         read_only_fields = ['id', 'order_number', 'created_at']
     
@@ -685,6 +709,10 @@ class OrderListSerializer(serializers.ModelSerializer):
             }
             for item in obj.items.all()[:20]
         ]
+
+    def get_currency_code(self, obj):
+        payment = next((item for item in obj.payments.all() if item.currency_id), None)
+        return payment.currency.code if payment else ''
 
 class OrderCreateSerializer(serializers.ModelSerializer):
     """Order create serializer (for direct order creation)"""
@@ -747,6 +775,7 @@ class OrderDetailSerializer(serializers.ModelSerializer):
     packages = serializers.SerializerMethodField()
     attachments = serializers.SerializerMethodField()
     freight_service = serializers.SerializerMethodField()
+    currency_code = serializers.SerializerMethodField()
     
     class Meta:
         model = Order
@@ -755,10 +784,12 @@ class OrderDetailSerializer(serializers.ModelSerializer):
             'store', 'store_name', 'sales_channel', 'sales_channel_name',
             'fulfillment_method', 'pickup_point', 'pickup_point_id', 'pickup_code',
             'status', 'payment_status',
-            'subtotal', 'shipping_cost', 'tax', 'discount', 'total',
+            'subtotal', 'shipping_cost', 'tax', 'discount', 'total', 'currency_code',
             'shipping_address', 'billing_address', 'shipping_address_id', 'billing_address_id',
             'customer_note', 'admin_note', 'items', 'packages', 'invoices', 'payments', 'activities',
-            'attachments', 'freight_service',
+            'attachments', 'freight_service', 'cancellation_reason', 'cancellation_state',
+            'cancellation_requested_at', 'warehouse_stopped_at', 'carrier_intercepted_at',
+            'carrier_intercept_reference',
             'created_at', 'updated_at',
             'paid_at', 'shipped_at', 'delivered_at'
         ]
@@ -838,6 +869,10 @@ class OrderDetailSerializer(serializers.ModelSerializer):
         from bfg.finance.serializers import PaymentSerializer
         payments = obj.payments.all()
         return PaymentSerializer(payments, many=True, context=self.context).data
+
+    def get_currency_code(self, obj):
+        payment = next((item for item in obj.payments.all() if item.currency_id), None)
+        return payment.currency.code if payment else ''
     
     def get_packages(self, obj):
         """Get packages for this order (from delivery.Package)"""
@@ -968,18 +1003,35 @@ class OrderPackageSerializer(serializers.ModelSerializer):
     billing_weight = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     total_billing_weight = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     quantity = serializers.IntegerField(source='pieces', read_only=True)
+    photos = serializers.SerializerMethodField()
     
     class Meta:
         model = Package
         fields = [
-            'id', 'order', 'template', 'template_name', 'package_number',
+            'id', 'order', 'consignment', 'template', 'template_name', 'package_number',
             'length', 'width', 'height', 'weight', 'quantity',
             'volumetric_weight', 'billing_weight', 'total_billing_weight',
-            'description', 'notes',
+            'description', 'notes', 'photos',
             'created_at'
         ]
+
+    def get_photos(self, obj):
+        from django.contrib.contenttypes.models import ContentType
+        from bfg.common.models import MediaLink
+        from bfg.common.serializers import signed_media_url
+
+        request = self.context.get('request')
+        links = MediaLink.objects.filter(
+            content_type=ContentType.objects.get_for_model(obj),
+            object_id=obj.pk,
+            description='package_photo',
+        ).select_related('media').order_by('position', 'created_at')
+        return [
+            {'id': link.media_id, 'url': signed_media_url(link.media, request)}
+            for link in links
+        ]
         read_only_fields = [
-            'id', 'volumetric_weight', 'billing_weight', 
+            'id', 'consignment', 'volumetric_weight', 'billing_weight',
             'total_billing_weight', 'created_at'
         ]
 

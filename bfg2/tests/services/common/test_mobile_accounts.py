@@ -61,3 +61,27 @@ def test_email_change_requires_reauthentication_and_verified_ownership(monkeypat
     assert submit(address.email).data['status'] == 'updated'
     user.refresh_from_db()
     assert user.email == address.email and user.username == 'merchant'
+
+def test_customer_detail_returns_only_assigned_groups_in_the_customer_workspace():
+    from bfg.common.models import Customer, CustomerTag
+    from bfg.common.serializers import CustomerDetailSerializer
+
+    store = Workspace.objects.create(name='First store', slug='first-store')
+    other = Workspace.objects.create(name='Second store', slug='second-store')
+    user = User.objects.create_user(username='customer')
+    customer = Customer.all_objects.create(workspace=store, user=user, customer_number='C1')
+    same_user_elsewhere = Customer.all_objects.create(workspace=other, user=user, customer_number='C2')
+    premium = CustomerTag.objects.create(workspace=store, name='Premium')
+    trade = CustomerTag.objects.create(workspace=store, name='Trade customer')
+    CustomerTag.objects.create(workspace=store, name='Unassigned')
+    private = CustomerTag.objects.create(workspace=other, name='Other store group')
+    private.customers.add(same_user_elsewhere, customer)
+
+    assert CustomerDetailSerializer(customer).data['customer_groups'] == []
+    customer.tags.add(trade, premium)
+    data = CustomerDetailSerializer(customer).data
+    assert data['customer_groups'] == [
+        {'id': premium.pk, 'name': 'Premium'}, {'id': trade.pk, 'name': 'Trade customer'},
+    ]
+    assert 'tier' not in data
+    assert 'experience_points' in data

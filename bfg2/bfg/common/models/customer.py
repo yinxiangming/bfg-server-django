@@ -29,10 +29,6 @@ class Customer(TenantScopedModel):
     # Customer-specific info
     customer_number = models.CharField(_("Customer Number"), max_length=50, blank=True)
     
-    tier = models.CharField(max_length=16, default='standard', choices=[
-        ('standard', 'Standard'), ('silver', 'Silver'), ('gold', 'Gold'), ('vip', 'VIP'),
-    ])
-
     # Business info
     company_name = models.CharField(_("Company Name"), max_length=255, blank=True)
     tax_number = models.CharField(_("Tax Number"), max_length=100, blank=True)

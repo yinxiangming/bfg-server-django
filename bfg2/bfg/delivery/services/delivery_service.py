@@ -15,7 +15,7 @@ from bfg.core.exceptions import ValidationError
 from bfg.delivery.exceptions import DeliveryUnavailable
 from bfg.delivery.models import (
     Warehouse, Carrier, FreightService, Manifest, Consignment,
-    Package, TrackingEvent, FreightStatus, FreightState
+    Package, ShipmentBookingRequest, TrackingEvent, FreightStatus, FreightState
 )
 from bfg.shop.models import Order
 from bfg.common.models import Address
@@ -50,9 +50,20 @@ class DeliveryService(BaseService):
         Returns:
             Consignment: Created consignment instance
         """
-        # Validate orders belong to workspace
+        # Lock and re-read orders so a direct consignment create cannot race a
+        # cancellation or continue from a stale admin screen.
         for order in orders:
             self.validate_workspace_access(order)
+        if orders:
+            order_ids = [order.pk for order in orders]
+            orders = list(Order.all_objects.select_for_update().filter(
+                pk__in=order_ids,
+                workspace=self.workspace,
+            ))
+            if len(orders) != len(set(order_ids)):
+                raise ValidationError('One or more orders are not available in this workspace.')
+            if any(order.status == 'cancelled' for order in orders):
+                raise ValidationError('Fulfillment is stopped because an order was cancelled.')
         
         # Get freight status - use provided status or get default
         status = kwargs.get('status')
@@ -88,6 +99,15 @@ class DeliveryService(BaseService):
             ship_date=kwargs.get('ship_date'),
             estimated_delivery=kwargs.get('estimated_delivery'),
         )
+        idempotency_key = kwargs.get('idempotency_key')
+        idempotency_fingerprint = kwargs.get('idempotency_fingerprint', '')
+        if idempotency_key or idempotency_fingerprint:
+            ShipmentBookingRequest.all_objects.create(
+                workspace=self.workspace,
+                consignment=consignment,
+                idempotency_key=idempotency_key,
+                idempotency_fingerprint=idempotency_fingerprint,
+            )
         
         # Link orders
         consignment.orders.set(orders)
@@ -101,6 +121,9 @@ class DeliveryService(BaseService):
                 order__workspace=self.workspace,
                 consignment__isnull=True
             )
+            package_ids = kwargs.get('package_ids')
+            if package_ids is not None:
+                order_packages = order_packages.filter(pk__in=package_ids)
             if not order_packages.exists():
                 raise ValidationError(
                     f"No packages found for the orders {order_ids}. Please add packages before creating consignment."
@@ -710,7 +733,9 @@ class DeliveryService(BaseService):
     
     def get_shipping_label(
         self,
-        consignment: Consignment
+        consignment: Consignment,
+        *,
+        include_document: bool = False,
     ) -> Dict[str, Any]:
         """
         Get shipping label for consignment.
@@ -742,12 +767,19 @@ class DeliveryService(BaseService):
         
         result = plugin.get_label(consignment.tracking_number)
         
-        return {
+        response = {
             'success': result.success,
             'label_url': result.label_url if result.success else '',
             'error': result.error if not result.success else '',
         }
-    
+        # Some carriers (e.g. Starshipit) return the original PDF bytes in place
+        # of a URL. Deliver them on this authenticated response when requested.
+        if include_document and result.success and not result.label_url and result.label_data:
+            import base64
+            if result.label_data.startswith(b'%PDF-'):
+                response['label_pdf_base64'] = base64.b64encode(result.label_data).decode('ascii')
+        return response
+
     def sync_tracking(
         self,
         consignment: Consignment

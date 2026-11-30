@@ -266,25 +266,21 @@ def invoice_history(workspace, limit: int = INVOICE_LIMIT) -> list:
     An empty list when the deployment has no management workspace: nothing issues
     platform bills there, so there are none to show.
     """
+    today = timezone.now().date()
+    return [invoice_entry(invoice, today) for invoice in workspace_invoices(workspace)[:limit]]
+
+
+def workspace_invoices(workspace):
+    """Bills issued by the platform to this tenant, including archived periods."""
     from bfg.finance.models import Invoice
 
     platform_workspace = get_platform_workspace()
     if platform_workspace is None or workspace is None or workspace.pk is None:
-        return []
-
-    today = timezone.now().date()
-    invoices = (
-        Invoice.all_objects.filter(
-            workspace=platform_workspace,
-            invoice_number__startswith=billing.invoice_number_prefix(workspace.pk),
-        )
-        .select_related("currency")
-        .prefetch_related("items")
-        # By id as well, so that bills issued on the same day come back in a fixed
-        # order rather than whichever one the database reaches first.
-        .order_by("-issue_date", "-id")[:limit]
-    )
-    return [invoice_entry(invoice, today) for invoice in invoices]
+        return Invoice.all_objects.none()
+    return Invoice.all_objects.filter(
+        workspace=platform_workspace,
+        invoice_number__startswith=billing.invoice_number_prefix(workspace.pk),
+    ).select_related('currency').prefetch_related('items').order_by('-issue_date', '-id')
 
 
 def invoice_entry(invoice, today: Optional[date] = None) -> dict:

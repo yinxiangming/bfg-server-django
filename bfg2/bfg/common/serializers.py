@@ -79,8 +79,8 @@ class WorkspaceSerializer(serializers.ModelSerializer):
     
     class Meta:
         model = Workspace
-        fields = ['id', 'name', 'slug', 'is_active', 'created_at', 'updated_at']
-        read_only_fields = ['id', 'created_at', 'updated_at']
+        fields = ['id', 'name', 'slug', 'is_active', 'email', 'phone', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'email', 'phone', 'created_at', 'updated_at']
 
 
 class StaffRoleSerializer(serializers.ModelSerializer):
@@ -266,6 +266,7 @@ class CustomerDetailSerializer(serializers.ModelSerializer):
     user = UserSerializer(read_only=True)
     user_id = serializers.IntegerField(write_only=True, required=False)
     segments = serializers.SerializerMethodField()
+    customer_groups = serializers.SerializerMethodField()
     experience_points = serializers.SerializerMethodField()
     addresses = serializers.SerializerMethodField()
     
@@ -275,10 +276,13 @@ class CustomerDetailSerializer(serializers.ModelSerializer):
             'id', 'workspace', 'user', 'user_id', 'customer_number',
             'company_name', 'tax_number', 'credit_limit', 'balance',
             'is_active', 'is_verified', 'verified_at', 'notes',
-            'segments', 'experience_points', 'addresses', 'created_at', 'updated_at'
+            'segments', 'customer_groups', 'experience_points', 'addresses', 'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'workspace', 'customer_number', 'balance', 'created_at', 'updated_at']
     
+    def get_customer_groups(self, obj):
+        return list(obj.tags.filter(workspace_id=obj.workspace_id).order_by('name', 'id').values('id', 'name'))
+
     def get_segments(self, obj):
         """Get customer segments that match this customer"""
         # Get all active segments for this workspace

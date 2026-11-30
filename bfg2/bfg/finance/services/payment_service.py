@@ -12,9 +12,9 @@ from django.utils.translation import gettext_lazy as _
 from bfg.core.services import BaseService
 from bfg.finance.exceptions import PaymentFailed, InsufficientFunds
 from bfg.finance.models import (
-    Payment, PaymentGateway, PaymentMethod, Refund, Transaction, Currency
+    Payment, PaymentGateway, PaymentMethod, Refund, RefundHandling, Transaction, Currency
 )
-from bfg.common.models import Customer
+from bfg.common.models import Customer, StaffMember
 from bfg.common.services import AuditService
 from bfg.shop.models import Order
 from bfg.delivery.models import FreightState
@@ -396,7 +396,11 @@ class PaymentService(BaseService):
         payment: Payment,
         transaction_type: str,
         amount: Decimal,
-        description: str
+        description: str,
+        *,
+        source_type: str = '',
+        source_id: Optional[int] = None,
+        created_by=None,
     ) -> Transaction:
         """
         Create transaction record
@@ -418,8 +422,10 @@ class PaymentService(BaseService):
             currency=payment.currency,
             payment=payment,
             invoice=payment.invoice,
+            source_type=source_type,
+            source_id=source_id,
             description=description,
-            created_by=self.user,
+            created_by=created_by or self.user,
         )
         
         return transaction
@@ -509,7 +515,9 @@ class PaymentService(BaseService):
                 idempotency_key=idempotency_key,
             ).first()
             if existing_attempt and (
-                existing_attempt.amount != amount or existing_attempt.reason != reason
+                existing_attempt.amount != amount
+                or existing_attempt.reason != reason
+                or RefundHandling.method_for(existing_attempt) != RefundHandling.Method.ORIGINAL_GATEWAY
             ):
                 raise ValidationError(
                     _("This Idempotency-Key was already used with different refund details.")
@@ -523,6 +531,11 @@ class PaymentService(BaseService):
             if not payment.gateway:
                 raise ValidationError(
                     _("Payment gateway was removed. Refund via gateway is not available for this payment.")
+                )
+            from bfg.finance.gateways.loader import gateway_supports_refunds
+            if not payment.gateway_transaction_id or not gateway_supports_refunds(payment.gateway):
+                raise PaymentFailed(
+                    _("The original payment method does not support remote refunds. Use manual processing.")
                 )
 
             if existing_attempt:
@@ -616,7 +629,92 @@ class PaymentService(BaseService):
             or _("Payment gateway did not confirm the refund."),
         )
 
-    def _finalize_confirmed_refund(self, refund_id: int, gateway_refund_id: str) -> Refund:
+    def create_manual_refund(
+        self,
+        payment: Payment,
+        amount: Decimal,
+        reason: str = '',
+        *,
+        idempotency_key: str,
+        forwarded_to: StaffMember | int,
+    ) -> Refund:
+        """Reserve refundable balance and record a real manual handoff."""
+        from bfg.core.exceptions import ValidationError
+        from django.db import models
+
+        self.validate_workspace_access(payment)
+        amount = Decimal(str(amount))
+        idempotency_key = str(idempotency_key or '').strip()
+        forwarded_to_id = getattr(forwarded_to, 'pk', forwarded_to)
+        if amount <= 0:
+            raise ValidationError(_("Refund amount must be greater than zero."))
+        if not idempotency_key or len(idempotency_key) > 255:
+            raise ValidationError(_("A valid Idempotency-Key is required for refunds."))
+        if not forwarded_to_id:
+            raise ValidationError(_("A manual refund must select an active workspace staff member."))
+
+        with transaction.atomic(), finance_operation_context(self.workspace, 'refund.manual.prepare'):
+            payment = Payment.all_objects.select_for_update().get(
+                pk=payment.pk,
+                workspace=self.workspace,
+            )
+            existing = payment.refunds.select_for_update().filter(
+                idempotency_key=idempotency_key,
+            ).first()
+            if existing:
+                if (
+                    existing.amount != amount
+                    or existing.reason != reason
+                    or RefundHandling.method_for(existing) != RefundHandling.Method.MANUAL
+                    or existing.handling.forwarded_to_id != forwarded_to_id
+                ):
+                    raise ValidationError(
+                        _("This Idempotency-Key was already used with different refund details.")
+                    )
+                existing._idempotent_replay = True
+                return existing
+            try:
+                handler = StaffMember.all_objects.select_for_update().get(
+                    pk=forwarded_to_id,
+                    workspace=self.workspace,
+                    is_active=True,
+                    user__is_active=True,
+                )
+            except (StaffMember.DoesNotExist, TypeError, ValueError):
+                raise ValidationError(
+                    _("The manual refund handler must be active in this workspace.")
+                )
+            if payment.status != 'completed':
+                raise ValidationError(_("Only completed payments can be refunded."))
+            reserved = payment.refunds.filter(
+                status__in=['pending', 'processing', 'completed'],
+            ).aggregate(total=models.Sum('amount'))['total'] or Decimal('0')
+            if reserved + amount > payment.amount:
+                raise ValidationError(
+                    f"Refund amount exceeds available amount. Payment: {payment.amount}, "
+                    f"Already refunded: {reserved}"
+                )
+            refund = Refund.objects.create(
+                payment=payment,
+                amount=amount,
+                reason=reason,
+                idempotency_key=idempotency_key,
+                status='processing',
+                created_by=self.user,
+            )
+            RefundHandling.objects.create(
+                refund=refund, method=RefundHandling.Method.MANUAL, forwarded_to=handler,
+            )
+            refund._idempotent_replay = False
+            return refund
+
+    def _finalize_confirmed_refund(
+        self,
+        refund_id: int,
+        gateway_refund_id: str,
+        *,
+        completed_by=None,
+    ) -> Refund:
         from django.db import models
 
         with transaction.atomic(), finance_operation_context(
@@ -632,12 +730,17 @@ class PaymentService(BaseService):
                 pk=refund_id, payment_id=payment.pk,
             )
             return self._complete_confirmed_refund(
-                payment, refund, gateway_refund_id, models,
+                payment, refund, gateway_refund_id, models, completed_by=completed_by,
             )
 
-    def _complete_confirmed_refund(self, payment, refund, gateway_refund_id, models):
+    def _complete_confirmed_refund(
+        self, payment, refund, gateway_refund_id, models, *, completed_by=None,
+    ):
         if refund.status == 'completed':
             return refund
+
+        if RefundHandling.method_for(refund) == RefundHandling.Method.MANUAL and completed_by is None:
+            raise PaymentFailed(_("A completion actor is required for a manual refund."))
 
         refund.gateway_refund_id = gateway_refund_id
         refund.status = 'completed'
@@ -649,6 +752,9 @@ class PaymentService(BaseService):
             'refund',
             -refund.amount,
             f"Refund #{refund.pk} for {payment.payment_number}: {refund.reason}",
+            source_type='refund',
+            source_id=refund.pk,
+            created_by=completed_by,
         )
 
         completed_total = payment.refunds.filter(status='completed').aggregate(

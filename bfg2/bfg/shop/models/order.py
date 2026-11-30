@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 from django.db import models
+from django.conf import settings
 from django.utils.translation import gettext_lazy as _
 from django.utils import timezone
 from decimal import Decimal
 
 from bfg.common.managers import TenantScopedModel
+
+CANCELLATION_AUDIT_KEY = 'fulfillment_cancellation'
 
 
 class Order(TenantScopedModel):
@@ -29,7 +32,7 @@ class Order(TenantScopedModel):
         ('failed', _('Failed')),
         ('refunded', _('Refunded')),
     )
-    
+
     workspace = models.ForeignKey('common.Workspace', on_delete=models.CASCADE, related_name='orders')
     customer = models.ForeignKey('common.Customer', on_delete=models.PROTECT, related_name='orders')
     store = models.ForeignKey('shop.Store', on_delete=models.PROTECT, related_name='orders')
@@ -122,7 +125,7 @@ class Order(TenantScopedModel):
     # Notes
     customer_note = models.TextField(_("Customer Note"), blank=True)
     admin_note = models.TextField(_("Admin Note"), blank=True)
-    
+
     # Timestamps
     created_at = models.DateTimeField(_("Created At"), default=timezone.now)
     updated_at = models.DateTimeField(_("Updated At"), auto_now=True)
@@ -150,9 +153,95 @@ class Order(TenantScopedModel):
         ]
         # Phase-0 PR-06: keep reverse FK / migration access unscoped.
         base_manager_name = 'all_objects'
+
+    def _cancellation_audit_entry(self, event):
+        """Resolve workflow actor/time from the immutable audit trail."""
+        cache = getattr(self, '_cancellation_audit_entries', None)
+        if cache is None:
+            from django.contrib.contenttypes.models import ContentType
+            from bfg.common.models import AuditLog
+
+            cache = {}
+            logs = AuditLog.objects.filter(
+                workspace=self.workspace,
+                content_type=ContentType.objects.get_for_model(type(self)),
+                object_id=self.pk,
+            ).select_related('user').order_by('created_at', 'pk')
+            for log in logs:
+                payload = (log.changes or {}).get(CANCELLATION_AUDIT_KEY)
+                if isinstance(payload, dict) and payload.get('event'):
+                    cache.setdefault(payload['event'], log)
+            self._cancellation_audit_entries = cache
+        return cache.get(event)
+
+    def _cancellation_audit_time(self, event):
+        log = self._cancellation_audit_entry(event)
+        return log.created_at if log else None
+
+    def _cancellation_audit_user(self, event):
+        log = self._cancellation_audit_entry(event)
+        return log.user if log else None
+
+    @property
+    def cancellation_requested_at(self):
+        return self._cancellation_audit_time('requested')
+
+    @property
+    def cancellation_requested_by(self):
+        return self._cancellation_audit_user('requested')
+
+    @property
+    def warehouse_stopped_at(self):
+        return self._cancellation_audit_time('warehouse_stopped')
+
+    @property
+    def warehouse_stopped_by(self):
+        return self._cancellation_audit_user('warehouse_stopped')
+
+    @property
+    def carrier_intercepted_at(self):
+        return self._cancellation_audit_time('carrier_intercepted')
+
+    @property
+    def carrier_intercepted_by(self):
+        return self._cancellation_audit_user('carrier_intercepted')
     
     def __str__(self):
         return f"Order {self.order_number}"
+
+
+class OrderCancellation(TenantScopedModel):
+    """Fulfilment workflow state for an order cancellation."""
+
+    STATE_CHOICES = (
+        ('none', _('Not cancelled')),
+        ('cancelled_before_fulfillment', _('Cancelled before fulfillment')),
+        ('warehouse_stop_requested', _('Waiting for warehouse stop confirmation')),
+        ('warehouse_stopped', _('Stopped by warehouse')),
+        ('carrier_intercept_required', _('Carrier intercept required')),
+        ('carrier_intercepted', _('Carrier interception confirmed')),
+    )
+
+    workspace = models.ForeignKey(
+        'common.Workspace', on_delete=models.CASCADE, related_name='order_cancellations',
+    )
+    order = models.OneToOneField(
+        Order, on_delete=models.CASCADE, related_name='cancellation',
+    )
+    reason = models.TextField(_("Cancellation Reason"), blank=True)
+    state = models.CharField(
+        _("Cancellation Fulfillment State"), max_length=40, choices=STATE_CHOICES,
+    )
+    carrier_intercept_reference = models.CharField(max_length=160, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['workspace', 'state']),
+        ]
+        base_manager_name = 'all_objects'
+
+    def __str__(self):
+        return f"Cancellation for {self.order.order_number}"
 
 
 class OrderItem(models.Model):

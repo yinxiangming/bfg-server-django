@@ -4,18 +4,22 @@ BFG Delivery Module API Views
 ViewSets for delivery module
 """
 
+import logging
+
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from django.contrib.contenttypes.models import ContentType
-from django.db import models
+from django.db import IntegrityError, models, transaction
+from django.utils import timezone
 
 from bfg.core.permissions import IsWorkspaceAdmin, IsWorkspaceStaff, StaffReadAdminWrite
 from bfg.core.read_only import exempt_from_read_only
 from bfg.common.constants import get_default_country_for_workspace
 from bfg.delivery.models import (
     Warehouse, PickupPoint, Carrier, FreightService, Manifest, Consignment,
+    ShipmentBookingRequest,
     Package, TrackingEvent, FreightStatus, DeliveryZone, PackagingType,
     FreightState, PackageTemplate
 )
@@ -222,6 +226,8 @@ class CarrierViewSet(viewsets.ModelViewSet):
         carrier = self.get_object()
         order_id = request.data.get('order_id')
         pickup_address = request.data.get('pickup_address')
+        requested_package_ids = request.data.get('package_ids')
+        recipient_address_id = request.data.get('shipping_address_id')
         
         if not order_id:
             return Response(
@@ -237,7 +243,12 @@ class CarrierViewSet(viewsets.ModelViewSet):
                 {'detail': 'Order not found'},
                 status=status.HTTP_404_NOT_FOUND
             )
-        
+        if order.status in {'cancelled', 'refunded', 'delivered'}:
+            return Response(
+                {'detail': 'This order is no longer eligible for a shipping quote.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
         # Build sender address dict
         if pickup_address:
             # Use provided pickup address
@@ -296,6 +307,18 @@ class CarrierViewSet(viewsets.ModelViewSet):
         
         # Get recipient address from order
         recipient_address = order.shipping_address
+        if recipient_address_id:
+            try:
+                customer_type = ContentType.objects.get_for_model(order.customer)
+                recipient_address = Address.objects.filter(
+                    workspace=request.workspace,
+                    pk=int(recipient_address_id),
+                ).filter(
+                    models.Q(pk=order.shipping_address_id) |
+                    models.Q(content_type=customer_type, object_id=order.customer_id)
+                ).first()
+            except (TypeError, ValueError):
+                recipient_address = None
         if not recipient_address:
             return Response(
                 {'detail': 'Order has no shipping address'},
@@ -303,7 +326,18 @@ class CarrierViewSet(viewsets.ModelViewSet):
             )
         
         # Get packages from order
-        order_packages = order.packages.all()
+        order_packages = order.packages.filter(consignment__isnull=True)
+        if requested_package_ids is not None:
+            try:
+                package_ids = {int(item) for item in requested_package_ids}
+            except (TypeError, ValueError):
+                package_ids = set()
+            order_packages = order_packages.filter(pk__in=package_ids)
+            if not package_ids or order_packages.count() != len(package_ids):
+                return Response(
+                    {'detail': 'One or more selected packages are unavailable.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
         if not order_packages.exists():
             return Response(
                 {'detail': 'Order has no packages'},
@@ -399,6 +433,13 @@ class CarrierViewSet(viewsets.ModelViewSet):
         carrier = self.get_object()
         order_id = request.data.get('order_id')
         service_code = request.data.get('service_code')
+        raw_package_ids = request.data.get('package_ids')
+        shipping_address_id = request.data.get('shipping_address_id')
+        idempotency_key = (request.headers.get('Idempotency-Key') or '').strip() or None
+        mobile_single_shipment = (
+            (request.headers.get('X-Mobile-Single-Shipment') or '').strip().lower()
+            in {'1', 'true', 'yes'}
+        )
         
         if not order_id:
             return Response(
@@ -411,16 +452,40 @@ class CarrierViewSet(viewsets.ModelViewSet):
                 {'detail': 'service_code is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
+
+        if idempotency_key and len(idempotency_key) > 255:
+            return Response(
+                {'detail': 'Idempotency-Key cannot exceed 255 characters'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        package_ids = None
+        if raw_package_ids is not None:
+            try:
+                package_ids = sorted({int(item) for item in raw_package_ids})
+            except (TypeError, ValueError):
+                return Response(
+                    {'detail': 'package_ids must contain integer package identifiers'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not package_ids:
+                return Response(
+                    {'detail': 'Select at least one package'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         
-        # Get order
+        # Resolve the order once for workspace scoping. Idempotent/mobile calls
+        # re-read it under a row lock immediately before reserving packages.
         try:
-            order = Order.objects.get(id=order_id, workspace=request.workspace)
+            order = Order.objects.get(
+                id=order_id,
+                workspace=request.workspace,
+            )
         except Order.DoesNotExist:
             return Response(
                 {'detail': 'Order not found'},
                 status=status.HTTP_404_NOT_FOUND
             )
-        
+
         # Get sender address (default warehouse)
         warehouse = Warehouse.objects.filter(
             workspace=request.workspace,
@@ -456,14 +521,6 @@ class CarrierViewSet(viewsets.ModelViewSet):
             }
         )
         
-        # Get recipient address from order
-        recipient_address = order.shipping_address
-        if not recipient_address:
-            return Response(
-                {'detail': 'Order has no shipping address'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
         # Get freight service (or create temp one from carrier)
         freight_service = FreightService.objects.filter(
             carrier=carrier,
@@ -484,27 +541,234 @@ class CarrierViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
         
-        # Create consignment
+        # Persist the local attempt before contacting the carrier. The short
+        # transaction serializes explicitly idempotent/mobile operations, so a
+        # retry from another process or device sees the pending attempt and does
+        # not purchase a second label. Historical callers without either header
+        # retain their existing multi-shipment behaviour.
         delivery_service = DeliveryService(workspace=request.workspace, user=request.user)
-        
+        import hashlib
+        idempotency_fingerprint = ''
+        if idempotency_key or mobile_single_shipment:
+            idempotency_fingerprint = hashlib.sha256(
+                f'{order.pk}:{carrier.pk}:{service_code}:{package_ids or "all"}:{shipping_address_id or order.shipping_address_id}'.encode('utf-8')
+            ).hexdigest()
+
+        def idempotency_replay(existing, booking_request):
+            same_operation = (
+                existing.orders.filter(pk=order.pk).exists()
+                and booking_request.idempotency_fingerprint == idempotency_fingerprint
+            )
+            if not same_operation:
+                return Response(
+                    {'detail': 'This Idempotency-Key was already used for a different shipment.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            confirmed = bool(existing.tracking_number)
+            return Response({
+                'success': confirmed,
+                'pending': not confirmed,
+                'idempotent_replay': True,
+                'consignment_id': existing.id,
+                'consignment_number': existing.consignment_number,
+                'tracking_number': existing.tracking_number,
+                'carrier_name': existing.service.carrier.name,
+                'service_code': existing.service.code,
+                'detail': (
+                    'An existing shipment was returned; no duplicate booking was created.'
+                    if confirmed else
+                    'A shipment attempt already exists and needs reconciliation; no duplicate booking was created.'
+                ),
+            }, status=status.HTTP_200_OK)
+
         try:
-            consignment = delivery_service.create_consignment(
-                orders=[order],
-                service=freight_service,
-                sender_address=sender_address,
-                recipient_address=recipient_address,
+            with transaction.atomic():
+                order_queryset = Order.objects
+                if idempotency_key or mobile_single_shipment:
+                    order_queryset = order_queryset.select_for_update()
+                locked_order = order_queryset.get(
+                    id=order_id,
+                    workspace=request.workspace,
+                )
+
+                existing = None
+                if idempotency_key:
+                    booking_request = ShipmentBookingRequest.objects.filter(
+                        workspace=request.workspace,
+                        idempotency_key=idempotency_key,
+                    ).select_related('consignment__service__carrier').first()
+                    existing = booking_request.consignment if booking_request else None
+                if existing:
+                    return idempotency_replay(existing, booking_request)
+
+                if mobile_single_shipment:
+                    existing_queryset = Consignment.objects.filter(
+                        workspace=request.workspace,
+                        orders=locked_order,
+                    ).exclude(
+                        state__in=[FreightState.CANCELLED.value, FreightState.RETURNED.value]
+                    )
+                    # Explicit package selection permits genuine split
+                    # fulfillment, while still replaying a request that targets
+                    # any package already reserved by an earlier mobile call.
+                    if package_ids is not None:
+                        existing_queryset = existing_queryset.filter(packages__pk__in=package_ids)
+                    existing = existing_queryset.select_related(
+                        'service__carrier'
+                    ).distinct().order_by('-created_at').first()
+                    if existing:
+                        confirmed = bool(existing.tracking_number)
+                        return Response({
+                            'success': confirmed,
+                            'pending': not confirmed,
+                            'idempotent_replay': True,
+                            'consignment_id': existing.id,
+                            'consignment_number': existing.consignment_number,
+                            'tracking_number': existing.tracking_number,
+                            'carrier_name': existing.service.carrier.name,
+                            'service_code': existing.service.code,
+                            'detail': (
+                                'An existing mobile shipment was returned; no duplicate booking was created.'
+                                if confirmed else
+                                'A mobile shipment attempt already exists and needs reconciliation; no duplicate booking was created.'
+                            ),
+                        }, status=status.HTTP_200_OK)
+
+                if locked_order.fulfillment_method != 'shipping':
+                    return Response(
+                        {'detail': 'Pickup orders cannot be handed to a carrier.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if locked_order.payment_status != 'paid':
+                    return Response(
+                        {'detail': 'Only paid orders can be shipped.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if locked_order.status in {'shipped', 'delivered', 'cancelled', 'refunded'}:
+                    return Response(
+                        {'detail': f"Order in '{locked_order.status}' status cannot be shipped."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                selected_package_ids = package_ids
+                if selected_package_ids is not None:
+                    selected_packages = Package.objects.filter(
+                        order=locked_order,
+                        consignment__isnull=True,
+                        pk__in=selected_package_ids,
+                    )
+                    if selected_packages.count() != len(selected_package_ids):
+                        return Response(
+                            {'detail': 'One or more selected packages are unavailable.'},
+                            status=status.HTTP_409_CONFLICT,
+                        )
+
+                recipient_address = locked_order.shipping_address
+                if shipping_address_id:
+                    try:
+                        customer_type = ContentType.objects.get_for_model(locked_order.customer)
+                        recipient_address = Address.objects.filter(
+                            workspace=request.workspace,
+                            pk=int(shipping_address_id),
+                        ).filter(
+                            models.Q(pk=locked_order.shipping_address_id) |
+                            models.Q(content_type=customer_type, object_id=locked_order.customer_id)
+                        ).first()
+                    except (TypeError, ValueError):
+                        recipient_address = None
+                if not recipient_address:
+                    return Response(
+                        {'detail': 'Order has no shipping address'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                consignment = delivery_service.create_consignment(
+                    orders=[locked_order],
+                    service=freight_service,
+                    sender_address=sender_address,
+                    recipient_address=recipient_address,
+                    idempotency_key=idempotency_key,
+                    idempotency_fingerprint=idempotency_fingerprint,
+                    package_ids=selected_package_ids,
+                )
+        except Order.DoesNotExist:
+            return Response(
+                {'detail': 'Order not found'},
+                status=status.HTTP_404_NOT_FOUND,
             )
-            
+        except IntegrityError:
+            # A simultaneous request can pass the first lookup and lose the
+            # workspace/key unique race. Re-read the winner after our failed
+            # transaction has rolled back, then apply the same compatibility
+            # check as an ordinary retry.
+            existing = None
+            if idempotency_key:
+                booking_request = ShipmentBookingRequest.objects.filter(
+                    workspace=request.workspace,
+                    idempotency_key=idempotency_key,
+                ).select_related('consignment__service__carrier').first()
+                existing = booking_request.consignment if booking_request else None
+            if existing is not None:
+                return idempotency_replay(existing, booking_request)
+            logging.getLogger(__name__).exception('Unable to reserve shipment for order %s', order.pk)
+            return Response(
+                {'detail': 'Unable to reserve the selected packages. Refresh the order before retrying.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception('Unable to prepare shipment for order %s', order.pk)
+            return Response(
+                {'detail': 'Unable to prepare this shipment. Check the order and available packages.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # The attempt and its package reservation have committed. Carrier I/O
+        # happens afterwards, so a process loss cannot erase the evidence needed
+        # to block an unsafe retry.
+        try:
             # Ship the consignment using carrier plugin
-            ship_result = delivery_service.ship_consignment(
-                consignment=consignment,
-                service_code=service_code
-            )
+            try:
+                ship_result = delivery_service.ship_consignment(
+                    consignment=consignment,
+                    service_code=service_code
+                )
+            except Exception:
+                logging.getLogger(__name__).exception('Carrier booking failed for consignment %s', consignment.pk)
+                if not (idempotency_key or mobile_single_shipment):
+                    return Response({'detail': 'Could not confirm the carrier booking.'}, status=status.HTTP_400_BAD_REQUEST)
+                ship_result = {'success': False}
             
             if not ship_result.get('success'):
+                # Carrier plugins also encode timeouts and transport failures as
+                # success=False. Idempotent/mobile callers must therefore keep
+                # the attempt for reconciliation unless a future carrier result
+                # explicitly guarantees that no booking occurred.
+                if idempotency_key or mobile_single_shipment:
+                    return Response({
+                        'success': False,
+                        'pending': True,
+                        'idempotent_replay': False,
+                        'consignment_id': consignment.id,
+                        'consignment_number': consignment.consignment_number,
+                        'tracking_number': consignment.tracking_number,
+                        'carrier_name': carrier.name,
+                        'service_code': service_code,
+                        'detail': (
+                            'The carrier result is uncertain. The local shipment attempt was retained '
+                            'for reconciliation; do not submit it again.'
+                        ),
+                        'error': 'Carrier booking result is uncertain.',
+                    }, status=status.HTTP_202_ACCEPTED)
+
+                # Preserve the legacy non-idempotent caller contract: release
+                # packages after a structured failure so it can retry.
+                consignment_number = consignment.consignment_number
+                with transaction.atomic():
+                    Package.objects.filter(consignment=consignment).update(consignment=None)
+                    consignment.delete()
                 return Response({
                     'success': False,
-                    'consignment_number': consignment.consignment_number,
+                    'consignment_number': consignment_number,
                     'error': ship_result.get('error', 'Failed to create shipment with carrier')
                 }, status=status.HTTP_400_BAD_REQUEST)
             
@@ -519,11 +783,13 @@ class CarrierViewSet(viewsets.ModelViewSet):
                 'label_url': ship_result.get('label_url', ''),
                 'carrier_name': carrier.name,
                 'service_code': service_code,
+                'idempotent_replay': False,
             })
             
-        except Exception as e:
+        except Exception:
+            logging.getLogger(__name__).exception('Unable to confirm booking for consignment %s', consignment.pk)
             return Response(
-                {'detail': str(e)},
+                {'detail': 'Could not confirm the carrier booking. Check the existing shipment before retrying.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -911,6 +1177,9 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
                 id__in=order_ids,
                 workspace=self.request.workspace
             )
+            if orders.filter(status='cancelled').exists():
+                from rest_framework.exceptions import ValidationError
+                raise ValidationError('Fulfillment is stopped because an order was cancelled.')
         
         # Create consignment using service
         delivery_service = DeliveryService(
@@ -1066,13 +1335,7 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
             "location": "Auckland"
         }
         """
-        consignment = self.get_object()
-        
-        service = DeliveryService(
-            workspace=request.workspace,
-            user=request.user
-        )
-        
+        candidate = self.get_object()
         event_type = request.data.get('event_type')
         description = request.data.get('description')
         location = request.data.get('location', '')
@@ -1082,17 +1345,37 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
                 {'detail': 'event_type and description are required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
+        if event_type == 'staff_handoff':
+            return Response(
+                {'detail': 'Use the handoff action to record a physical carrier handoff.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         
+        from bfg.delivery.custody import event_implies_carrier_custody
+        from bfg.shop.models import Order
+
         is_public = request.data.get('is_public', False)
-        
-        tracking_event = service.add_tracking_event(
-            target=consignment,
-            event_type=event_type,
-            description=description,
-            location=location,
-            is_public=is_public,
-            user=request.user
-        )
+        with transaction.atomic():
+            orders = list(Order.objects.select_for_update().filter(
+                workspace=request.workspace,
+                consignments=candidate,
+            ))
+            consignment = Consignment.objects.select_for_update().get(pk=candidate.pk)
+            if event_implies_carrier_custody(event_type):
+                if any(order.status == 'cancelled' for order in orders):
+                    return Response(
+                        {'detail': 'Carrier progress cannot be recorded after cancellation.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+            service = DeliveryService(workspace=request.workspace, user=request.user)
+            tracking_event = service.add_tracking_event(
+                target=consignment,
+                event_type=event_type,
+                description=description,
+                location=location,
+                is_public=is_public,
+                user=request.user,
+            )
         
         serializer = TrackingEventSerializer(tracking_event)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
@@ -1109,7 +1392,7 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
         POST /api/v1/delivery/consignments/{consignment_number}/update_status/
         Body: {"status_id": 5}
         """
-        consignment = self.get_object()
+        candidate = self.get_object()
         status_id = request.data.get('status_id')
         
         if not status_id:
@@ -1124,13 +1407,73 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
                 workspace=request.workspace,
                 type='consignment'
             )
-            
-            service = DeliveryService(
-                workspace=request.workspace,
-                user=request.user
-            )
-            
-            consignment = service.update_consignment_status(consignment, new_status)
+            from bfg.shop.models import Order, OrderCancellation
+            from bfg.shop.services import OrderService
+
+            with transaction.atomic():
+                orders = list(Order.objects.select_for_update().filter(
+                    workspace=request.workspace,
+                    consignments=candidate,
+                ))
+                consignment = Consignment.objects.select_for_update().get(pk=candidate.pk)
+                is_stop_confirmation = new_status.state in {
+                    FreightState.CANCELLED.value, FreightState.RETURNED.value,
+                }
+                cancelled = [order for order in orders if order.status == 'cancelled']
+                cancellation_by_order = {
+                    item.order_id: item
+                    for item in OrderCancellation.all_objects.select_for_update().filter(
+                        workspace=request.workspace,
+                        order_id__in=[order.pk for order in cancelled],
+                    )
+                }
+                if cancelled and not is_stop_confirmation:
+                    return Response(
+                        {'detail': 'Fulfillment is stopped because an order was cancelled.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if is_stop_confirmation and any(
+                    cancellation_by_order.get(order.pk) is not None
+                    and cancellation_by_order[order.pk].state == 'carrier_intercept_required'
+                    for order in cancelled
+                ):
+                    return Response(
+                        {'detail': 'Record the carrier confirmation reference on the order before releasing stock.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if is_stop_confirmation and any(
+                    cancellation_by_order.get(order.pk) is None
+                    or cancellation_by_order[order.pk].state not in {'warehouse_stop_requested', 'warehouse_stopped'}
+                    for order in cancelled
+                ):
+                    return Response(
+                        {'detail': 'The cancellation has no recorded warehouse stop request; reconcile it manually.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                service = DeliveryService(workspace=request.workspace, user=request.user)
+                consignment = service.update_consignment_status(consignment, new_status)
+                if is_stop_confirmation:
+                    order_service = OrderService(workspace=request.workspace, user=request.user)
+                    for order in cancelled:
+                        cancellation = cancellation_by_order[order.pk]
+                        previous = cancellation.state
+                        if previous == 'warehouse_stop_requested':
+                            order_service.release_stock_reservations(order)
+                            cancellation.state = 'warehouse_stopped'
+                            cancellation.save(update_fields=['state'])
+                            order.save(update_fields=['updated_at'])
+                            from bfg.common.services import AuditService
+                            AuditService(
+                                workspace=request.workspace,
+                                user=request.user,
+                            ).log_update(
+                                order,
+                                changes={'fulfillment_cancellation': {
+                                    'event': 'warehouse_stopped',
+                                    'state': {'old': previous, 'new': 'warehouse_stopped'},
+                                }},
+                                description=f'Warehouse stop confirmed for order {order.order_number}',
+                            )
             
             serializer = self.get_serializer(consignment)
             return Response(serializer.data)
@@ -1154,14 +1497,30 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
         from bfg.common.services import AuditService
         from bfg.delivery.services import DeliveryService
         
-        consignment = self.get_object()
-        
-        service = DeliveryService(
-            workspace=request.workspace,
-            user=request.user
-        )
-        
-        result = service.get_shipping_label(consignment)
+        from bfg.shop.models import Order
+
+        candidate = self.get_object()
+        with transaction.atomic():
+            orders = list(Order.objects.select_for_update().filter(
+                workspace=request.workspace,
+                consignments=candidate,
+            ))
+            consignment = Consignment.objects.select_for_update().get(pk=candidate.pk)
+            if any(order.status == 'cancelled' for order in orders):
+                return Response(
+                    {'detail': 'Fulfillment is stopped because the order was cancelled.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            service = DeliveryService(
+                workspace=request.workspace,
+                user=request.user
+            )
+
+            if request.data.get('include_document') is True:
+                result = service.get_shipping_label(consignment, include_document=True)
+            else:
+                result = service.get_shipping_label(consignment)
         
         # Audit log
         audit = AuditService(workspace=request.workspace, user=request.user)
@@ -1182,6 +1541,57 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
         )
         
         return Response(result, status=status.HTTP_200_OK if result.get('success') else status.HTTP_400_BAD_REQUEST)
+
+    @exempt_from_read_only
+    @action(detail=True, methods=['post'])
+    def handoff(self, request, consignment_number=None):
+        """Record the physical carrier handoff, rejecting every stale cancelled screen."""
+        from bfg.shop.models import Order, OrderCancellation
+        from bfg.delivery.permissions import can_update_consignments
+
+        if not can_update_consignments(request):
+            return Response(
+                {'detail': 'Warehouse fulfillment permission is required.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        candidate = Consignment.objects.get(
+            consignment_number=consignment_number,
+            workspace=request.workspace,
+        )
+        with transaction.atomic():
+            # Keep the same lock order as cancellation: Order, then Consignment.
+            # This avoids a deadlock while making the cancellation/handoff
+            # decision mutually exclusive.
+            orders = list(Order.objects.select_for_update().filter(
+                workspace=request.workspace,
+                consignments=candidate,
+            ))
+            consignment = Consignment.objects.select_for_update().get(pk=candidate.pk)
+            blocked = next((order for order in orders if order.status == 'cancelled'), None)
+            if blocked:
+                cancellation = OrderCancellation.all_objects.filter(
+                    workspace=request.workspace,
+                    order=blocked,
+                ).first()
+                return Response({
+                    'detail': 'Carrier handoff blocked: the order was cancelled.',
+                    'order_id': blocked.id,
+                    'cancellation_state': cancellation.state if cancellation else 'none',
+                }, status=status.HTTP_409_CONFLICT)
+            from bfg.delivery.custody import STAFF_HANDOFF_EVENT_TYPE, staff_handoff_event
+            if staff_handoff_event(consignment) is None:
+                DeliveryService(
+                    workspace=request.workspace,
+                    user=request.user,
+                ).add_tracking_event(
+                    target=consignment,
+                    event_type=STAFF_HANDOFF_EVENT_TYPE,
+                    description='Physical carrier handoff confirmed by warehouse staff.',
+                    is_public=False,
+                    user=request.user,
+                )
+        return Response(ConsignmentDetailSerializer(consignment, context={'request': request}).data)
     
     @action(detail=True, methods=['post'])
     def cancel(self, request, consignment_number=None):
@@ -1348,6 +1758,22 @@ class TrackingEventViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(content_type=package_ct, object_id=package_id)
         
         return queryset.order_by('-event_time', '-created_at')
+
+    def update(self, request, *args, **kwargs):
+        if self.get_object().event_type == 'staff_handoff':
+            return Response(
+                {'detail': 'Staff handoff events are immutable.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return super().update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        if self.get_object().event_type == 'staff_handoff':
+            return Response(
+                {'detail': 'Staff handoff events are immutable.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return super().destroy(request, *args, **kwargs)
 
 
 class PackageTemplateViewSet(viewsets.ModelViewSet):

@@ -290,7 +290,14 @@ def on_consignment_created(event_data):
         from bfg.shop.services import OrderService
         order_svc = OrderService(workspace=workspace, user=user)
         for order in consignment.orders.all():
-            if order.status not in ('cancelled', 'refunded', 'delivered'):
+            if order.status in ('cancelled', 'refunded', 'delivered'):
+                continue
+            # A split shipment is not the end of fulfillment. Keep the order
+            # in the queue until every physical package has a consignment.
+            if order.packages.filter(consignment__isnull=True).exists():
+                if order.status in ('pending', 'paid'):
+                    order_svc.update_order_status(order, 'processing')
+            else:
                 order_svc.update_order_status(order, 'shipped')
     except Exception as e:
         logger.error(f"Error handling consignment.created event: {e}", exc_info=True)

@@ -644,63 +644,42 @@ def test_calculate_order_totals_free_shipping_discount_sets_shipping_to_zero(mon
 
 @pytest.mark.django_db
 def test_cancel_order_normal(monkeypatch):
-    service = OrderService(workspace=SimpleNamespace(id=1), user=None)
-    monkeypatch.setattr(service, "validate_workspace_access", lambda _obj: None)
-
-    saved = {}
-    events = {}
-
-    order = SimpleNamespace(
-        order_number="ORD-001",
-        status="pending",
-        admin_note="",
-        save=lambda: saved.update({"status": order.status}),
-    )
-    released = []
-    monkeypatch.setattr(service, "release_stock_reservations", lambda obj: (released.append(obj), obj)[1])
-    monkeypatch.setattr(service, "emit_event", lambda name, data: events.update({"name": name}))
-
-    class _FakeAudit:
-        def __init__(self, **_kw):
-            pass
-
-        def log_update(self, *_a, **_kw):
-            pass
-
-    monkeypatch.setattr("bfg.shop.services.order_service.AuditService", _FakeAudit)
+    shop = _shop("cancel-pending")
+    order = _order(shop, "ORD-001")
+    service = OrderService(workspace=shop.workspace, user=None)
+    release = Mock(side_effect=lambda locked_order: locked_order)
+    emit = Mock()
+    monkeypatch.setattr(service, "release_stock_reservations", release)
+    monkeypatch.setattr(service, "emit_event", emit)
 
     result = service.cancel_order(order, reason="Customer request")
 
-    assert released == [order]
-    assert result.status == "cancelled"
-    assert saved["status"] == "cancelled"
-    assert events["name"] == "order.cancelled"
+    release.assert_called_once_with(order)
+    order.refresh_from_db()
+    assert result.status == order.status == "cancelled"
+    cancellation = order.cancellation
+    assert cancellation.state == "cancelled_before_fulfillment"
+    assert cancellation.reason == "Customer request"
+    emit.assert_called_once_with("order.cancelled", {
+        "order": order, "old_status": "pending", "reason": "Customer request",
+    })
 
 
 @pytest.mark.django_db
-def test_cancel_order_delivered_raises_exception(monkeypatch):
+@pytest.mark.parametrize("final_status", ["delivered", "cancelled", "refunded"])
+def test_cancel_order_rechecks_persisted_status(final_status):
     from bfg.shop.exceptions import OrderNotCancellable
 
-    service = OrderService(workspace=SimpleNamespace(id=1), user=None)
-    monkeypatch.setattr(service, "validate_workspace_access", lambda _obj: None)
-
-    order = SimpleNamespace(order_number="ORD-002", status="delivered", admin_note="")
+    shop = _shop("cancel-stale")
+    order = _order(shop, "ORD-002")
+    Order.all_objects.filter(pk=order.pk).update(status=final_status)
+    service = OrderService(workspace=shop.workspace, user=None)
 
     with pytest.raises(OrderNotCancellable):
         service.cancel_order(order)
 
-
-@pytest.mark.django_db
-def test_cancel_order_already_cancelled_raises_exception(monkeypatch):
-    from bfg.shop.exceptions import OrderNotCancellable
-
-    service = OrderService(workspace=SimpleNamespace(id=1), user=None)
-    monkeypatch.setattr(service, "validate_workspace_access", lambda _obj: None)
-
-    order = SimpleNamespace(order_number="ORD-003", status="cancelled", admin_note="")
-
-    with pytest.raises(OrderNotCancellable):
-        service.cancel_order(order)
+    order.refresh_from_db()
+    assert order.status == final_status
 
 
 # ---------------------------------------------------------------------------

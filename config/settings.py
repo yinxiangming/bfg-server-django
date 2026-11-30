@@ -511,6 +511,7 @@ CORS_ALLOW_HEADERS = [
     'content-type', 'dnt', 'origin', 'user-agent', 'x-csrftoken',
     'x-requested-with', 'x-workspace-id', 'x-forwarded-host',
     'x-api-key', 'x-api-secret', 'x-bfg-cart-session', 'x-cart-id',
+    'idempotency-key', 'x-mobile-single-shipment',
 ]
 CORS_EXPOSE_HEADERS = [
     'X-Request-Id',

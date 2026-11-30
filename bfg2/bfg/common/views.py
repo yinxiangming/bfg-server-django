@@ -115,6 +115,26 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
             return [IsAuthenticated()]
         return super().get_permissions()
     
+    @action(detail=True, methods=['get'], url_path='staff-directory')
+    def staff_directory(self, request, pk=None):
+        from bfg.common.models import StaffMember
+        from rest_framework.exceptions import NotFound
+        from rest_framework.pagination import PageNumberPagination
+
+        workspace = self.get_object()
+        if getattr(request, 'workspace', None) != workspace:
+            raise NotFound()
+        members = StaffMember.objects.filter(workspace=workspace, is_active=True, user__is_active=True).select_related(
+            'user', 'role'
+        ).order_by('user__first_name', 'user__last_name', 'pk')
+        paginator = PageNumberPagination()
+        paginator.page_size = 10
+        rows = paginator.paginate_queryset(members, request, view=self)
+        return paginator.get_paginated_response([{
+            'id': member.pk, 'name': member.user.get_full_name() or member.user.username,
+            'role': member.role.name, 'email': member.user.email, 'phone': member.user.phone,
+        } for member in rows])
+
     def get_queryset(self):
         """Get workspaces for current user"""
         user = self.request.user
@@ -1368,6 +1388,37 @@ class MeViewSet(viewsets.GenericViewSet):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data)
+
+    @exempt_from_read_only
+    @action(detail=False, methods=['post'], url_path='change-email')
+    def change_email(self, request):
+        from allauth.account.models import EmailAddress
+        from django.db import IntegrityError
+        from rest_framework import serializers
+
+        email = serializers.EmailField().run_validation(request.data.get('email')).lower()
+        if not request.user.check_password(request.data.get('password') or ''):
+            return Response({'detail': 'Current password is incorrect.'}, status=400)
+        try:
+            with transaction.atomic():
+                user = User.objects.select_for_update().get(pk=request.user.pk)
+                if user.email.lower() == email:
+                    return Response({'status': 'updated'})
+                occupied = (User.objects.filter(email__iexact=email).exclude(pk=user.pk).exists()
+                            or EmailAddress.objects.filter(email__iexact=email, verified=True).exclude(user=user).exists())
+                if occupied:
+                    return Response({'detail': 'Email address is unavailable.'}, status=400)
+                address, _ = EmailAddress.objects.get_or_create(user=user, email=email)
+                if address.verified:
+                    address.set_as_primary()
+                    return Response({'status': 'updated'})
+                from allauth.core import ratelimit
+                if not ratelimit.consume(request, action='confirm_email', key=email):
+                    return Response({'detail': 'Please wait before requesting another verification email.'}, status=429)
+                address.send_confirmation(request, signup=False)
+        except IntegrityError:
+            return Response({'detail': 'Email address is unavailable.'}, status=400)
+        return Response({'status': 'verification_sent'})
 
     @action(detail=False, methods=['post'], url_path='avatar')
     def avatar_upload(self, request):

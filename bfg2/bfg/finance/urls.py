@@ -4,6 +4,7 @@ from .views import (
     InvoiceViewSet, InvoiceSettingsViewSet, PaymentViewSet, PaymentMethodViewSet,
     PaymentGatewayViewSet, CurrencyViewSet, BrandViewSet, FinancialCodeViewSet,
     TaxRateViewSet, TransactionViewSet, WalletViewSet, WithdrawalRequestViewSet,
+    RefundViewSet,
 )
 
 router = DefaultRouter()
@@ -19,6 +20,7 @@ router.register(r'tax-rates', TaxRateViewSet, basename='tax-rate')
 router.register(r'transactions', TransactionViewSet, basename='transaction')
 router.register(r'wallets', WalletViewSet, basename='wallet')
 router.register(r'withdrawal-requests', WithdrawalRequestViewSet, basename='withdrawal-request')
+router.register(r'refunds', RefundViewSet, basename='refund')
 
 urlpatterns = [
     path('', include(router.urls)),

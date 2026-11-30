@@ -33,6 +33,8 @@ class BasePaymentGateway(ABC):
     gateway_type: str = None  # e.g., 'stripe', 'paypal'
     display_name: str = None  # e.g., 'Stripe', 'PayPal'
     supported_methods: list = []  # e.g., ['card', 'bank']
+    # Opt-in: offline/manual plugins must never be offered as remote refunds.
+    supports_refunds = False
     # Clients that can use this gateway: 'web', 'android', 'ios', 'mp'. Empty = all.
     supported_clients: list = []
     # Fulfillment methods this gateway can settle: 'shipping', 'pickup'. Empty = all.

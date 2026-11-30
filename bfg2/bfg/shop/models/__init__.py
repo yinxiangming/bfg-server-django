@@ -5,7 +5,7 @@ from .product import Product, ProductTag, ProductVariant, VariantInventory
 from .product_price_history import ProductPriceHistory
 from .store import Store
 from .cart import Cart, CartItem
-from .order import Order, OrderItem
+from .order import Order, OrderCancellation, OrderItem
 from .stock_reservation import OrderItemStockReservation
 from .subscription import Subscription, SubscriptionPlan
 from .review import ProductReview

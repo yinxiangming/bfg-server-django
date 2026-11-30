@@ -5,6 +5,7 @@ Logistics, shipment tracking, and warehouse management.
 """
 
 from enum import Enum
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 from django.utils import timezone
@@ -315,7 +316,7 @@ class FreightState(Enum):
             (cls.CANCELLED.value, _("Cancelled")),
             (cls.RETURNED.value, _("Returned")),
         ]
-    
+
 
 class FreightStatus(models.Model):    
     """Freight status - workspace customizable"""
@@ -469,7 +470,6 @@ class Manifest(models.Model):
     is_closed = models.BooleanField(_("Closed"), default=False)
     
     notes = models.TextField(_("Notes"), blank=True)
-    
     tracking_events = GenericRelation('delivery.TrackingEvent', related_query_name='manifest')
     
     created_at = models.DateTimeField(_("Created At"), default=timezone.now)
@@ -516,7 +516,6 @@ class Consignment(models.Model):
     estimated_delivery = models.DateField(_("Estimated Delivery"), null=True, blank=True)
     actual_delivery = models.DateTimeField(_("Actual Delivery"), null=True, blank=True)
     notes = models.TextField(_("Notes"), blank=True)
-    
     tracking_events = GenericRelation('delivery.TrackingEvent', related_query_name='consignment')
     
     created_at = models.DateTimeField(_("Created At"), default=timezone.now)
@@ -532,9 +531,57 @@ class Consignment(models.Model):
             models.Index(fields=['tracking_number']),
             models.Index(fields=['status']),
         ]
-    
+
     def __str__(self):
         return self.consignment_number
+
+    @property
+    def handed_off_at(self):
+        # Compatibility for service callers; the API serializer exposes the
+        # same key without restoring the removed database column.
+        from bfg.delivery.custody import staff_handoff_event
+        event = staff_handoff_event(self)
+        return event.event_time if event else None
+
+    @property
+    def handed_off_by(self):
+        from bfg.delivery.custody import staff_handoff_event
+        event = staff_handoff_event(self)
+        return event.created_by if event else None
+
+    @property
+    def handed_off_by_id(self):
+        from bfg.delivery.custody import staff_handoff_event
+        event = staff_handoff_event(self)
+        return event.created_by_id if event else None
+
+
+class ShipmentBookingRequest(TenantScopedModel):
+    """Durable reservation of one carrier-booking attempt."""
+
+    workspace = models.ForeignKey(
+        'common.Workspace', on_delete=models.CASCADE, related_name='shipment_booking_requests',
+    )
+    consignment = models.OneToOneField(
+        Consignment, on_delete=models.CASCADE, related_name='booking_request',
+    )
+    idempotency_key = models.CharField(max_length=255, null=True, blank=True)
+    idempotency_fingerprint = models.CharField(max_length=64, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['workspace', '-created_at'])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['workspace', 'idempotency_key'],
+                name='delivery_booking_request_workspace_key_uniq',
+            ),
+        ]
+        base_manager_name = 'all_objects'
+
+    def __str__(self):
+        return f"Booking request for {self.consignment.consignment_number}"
 
 
 class Package(models.Model):
@@ -633,6 +680,7 @@ class TrackingEvent(models.Model):
         ('status_change', _('Status Changed')),
         ('attribute_change', _('Attribute Changed')),
         ('picked_up', _('Picked Up')),
+        ('staff_handoff', _('Staff Carrier Handoff')),
         ('in_transit', _('In Transit')),
         ('out_for_delivery', _('Out for Delivery')),
         ('delivered', _('Delivered')),
@@ -670,6 +718,22 @@ class TrackingEvent(models.Model):
     def __str__(self):
         target_str = str(self.target) if self.target else f"{self.content_type} {self.object_id}"
         return f"{target_str} - {self.get_event_type_display()}"
+
+    def save(self, *args, **kwargs):
+        # A staff handoff is custody evidence, not an editable tracking note.
+        # Corrections must be additive so the original actor/time remains.
+        if self.pk:
+            original_type = type(self).objects.filter(pk=self.pk).values_list(
+                'event_type', flat=True,
+            ).first()
+            if original_type == 'staff_handoff' or self.event_type == 'staff_handoff':
+                raise ValidationError('Staff handoff events are immutable.')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.event_type == 'staff_handoff':
+            raise ValidationError('Staff handoff events are immutable.')
+        return super().delete(*args, **kwargs)
 
 
 class DeliveryZone(models.Model):

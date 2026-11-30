@@ -33,15 +33,6 @@ class Order(TenantScopedModel):
         ('refunded', _('Refunded')),
     )
 
-    CANCELLATION_STATE_CHOICES = (
-        ('none', _('Not cancelled')),
-        ('cancelled_before_fulfillment', _('Cancelled before fulfillment')),
-        ('warehouse_stop_requested', _('Waiting for warehouse stop confirmation')),
-        ('warehouse_stopped', _('Stopped by warehouse')),
-        ('carrier_intercept_required', _('Carrier intercept required')),
-        ('carrier_intercepted', _('Carrier interception confirmed')),
-    )
-    
     workspace = models.ForeignKey('common.Workspace', on_delete=models.CASCADE, related_name='orders')
     customer = models.ForeignKey('common.Customer', on_delete=models.PROTECT, related_name='orders')
     store = models.ForeignKey('shop.Store', on_delete=models.PROTECT, related_name='orders')
@@ -135,18 +126,6 @@ class Order(TenantScopedModel):
     customer_note = models.TextField(_("Customer Note"), blank=True)
     admin_note = models.TextField(_("Admin Note"), blank=True)
 
-    # Cancellation is also a fulfillment hold. The explicit state is what lets
-    # customer service distinguish "asked the warehouse" from "physically
-    # stopped", while every execution endpoint can reject stale open screens.
-    cancellation_reason = models.TextField(_("Cancellation Reason"), blank=True)
-    cancellation_state = models.CharField(
-        _("Cancellation Fulfillment State"),
-        max_length=40,
-        choices=CANCELLATION_STATE_CHOICES,
-        default='none',
-    )
-    carrier_intercept_reference = models.CharField(max_length=160, blank=True)
-    
     # Timestamps
     created_at = models.DateTimeField(_("Created At"), default=timezone.now)
     updated_at = models.DateTimeField(_("Updated At"), auto_now=True)
@@ -229,6 +208,40 @@ class Order(TenantScopedModel):
     
     def __str__(self):
         return f"Order {self.order_number}"
+
+
+class OrderCancellation(TenantScopedModel):
+    """Fulfilment workflow state for an order cancellation."""
+
+    STATE_CHOICES = (
+        ('none', _('Not cancelled')),
+        ('cancelled_before_fulfillment', _('Cancelled before fulfillment')),
+        ('warehouse_stop_requested', _('Waiting for warehouse stop confirmation')),
+        ('warehouse_stopped', _('Stopped by warehouse')),
+        ('carrier_intercept_required', _('Carrier intercept required')),
+        ('carrier_intercepted', _('Carrier interception confirmed')),
+    )
+
+    workspace = models.ForeignKey(
+        'common.Workspace', on_delete=models.CASCADE, related_name='order_cancellations',
+    )
+    order = models.OneToOneField(
+        Order, on_delete=models.CASCADE, related_name='cancellation',
+    )
+    reason = models.TextField(_("Cancellation Reason"), blank=True)
+    state = models.CharField(
+        _("Cancellation Fulfillment State"), max_length=40, choices=STATE_CHOICES,
+    )
+    carrier_intercept_reference = models.CharField(max_length=160, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['workspace', 'state']),
+        ]
+        base_manager_name = 'all_objects'
+
+    def __str__(self):
+        return f"Cancellation for {self.order.order_number}"
 
 
 class OrderItem(models.Model):

@@ -19,7 +19,7 @@ from bfg.core.permissions import (
 )
 from bfg.finance.models import (
     Currency, PaymentGateway, PaymentMethod, Brand, FinancialCode,
-    Invoice, InvoiceSettings, Payment, Refund, TaxRate, Transaction, Wallet, WithdrawalRequest,
+    Invoice, InvoiceSettings, Payment, Refund, RefundHandling, TaxRate, Transaction, Wallet, WithdrawalRequest,
 )
 from bfg.finance.serializers import (
     CurrencySerializer, PaymentGatewaySerializer, PaymentMethodSerializer,
@@ -946,7 +946,7 @@ class RefundViewSet(viewsets.ModelViewSet):
             payment__workspace=self.request.workspace
         ).select_related(
             'payment__customer', 'payment__currency',
-            'forwarded_to__user',
+            'handling__forwarded_to__user',
         ).order_by('-created_at')
         payment_id = self.request.query_params.get('payment')
         if payment_id:
@@ -990,7 +990,7 @@ class RefundViewSet(viewsets.ModelViewSet):
         amount = Decimal(str(serializer.validated_data['amount']))
         reason = serializer.validated_data.get('reason', '')
         processing_method = serializer.validated_data.get('processing_method', 'original_gateway')
-        forwarded_to = serializer.validated_data.get('forwarded_to')
+        forwarded_to = serializer.validated_data.get('handling', {}).get('forwarded_to_id')
         idempotency_key = (self.request.headers.get('Idempotency-Key') or '').strip()
         if not idempotency_key:
             from rest_framework.exceptions import ValidationError
@@ -1041,7 +1041,7 @@ class RefundViewSet(viewsets.ModelViewSet):
         from bfg.finance.services import PaymentService
 
         refund = self.get_object()
-        if refund.processing_method != 'manual':
+        if RefundHandling.method_for(refund) != RefundHandling.Method.MANUAL:
             return Response(
                 {'detail': 'Only manually processed refunds can be completed here.'},
                 status=status.HTTP_409_CONFLICT,

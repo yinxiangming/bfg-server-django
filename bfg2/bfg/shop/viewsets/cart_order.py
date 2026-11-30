@@ -19,7 +19,9 @@ from rest_framework.exceptions import PermissionDenied, ValidationError as APIVa
 from decimal import Decimal
 
 from bfg.common.models import Customer, Address, MediaLink
-from bfg.shop.models import Cart, CartItem, Order, OrderItem, Product, ProductVariant, Store
+from bfg.shop.models import (
+    Cart, CartItem, Order, OrderCancellation, OrderItem, Product, ProductVariant, Store,
+)
 from bfg.delivery.models import Consignment, FreightState, PackageTemplate
 from bfg.delivery.models import Package
 from bfg.shop.serializers import (
@@ -426,7 +428,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         
         queryset = Order.objects.filter(workspace=workspace).select_related(
             'customer', 'customer__user', 'store', 'shipping_address', 'billing_address',
-            'pickup_point'
+            'pickup_point', 'cancellation'
         ).annotate(
             # One EXISTS instead of a query per row: the list shows this on
             # every order, and a bank-transfer shop has one on most of them.
@@ -1091,26 +1093,41 @@ class OrderViewSet(viewsets.ModelViewSet):
             workspace=request.workspace,
             orders=order,
         ).exclude(state__in=[FreightState.CANCELLED.value, FreightState.RETURNED.value])
-        if active.filter(carrier_custody_q()).distinct().exists():
-            order.cancellation_state = 'carrier_intercept_required'
-            order.save(update_fields=['cancellation_state', 'updated_at'])
+        has_carrier_custody = active.filter(carrier_custody_q()).distinct().exists()
+        cancellation = OrderCancellation.all_objects.select_for_update().filter(
+            order=order,
+            workspace=request.workspace,
+        ).first()
+        if has_carrier_custody:
+            if cancellation is None:
+                cancellation = OrderCancellation.all_objects.create(
+                    workspace=request.workspace,
+                    order=order,
+                    state='carrier_intercept_required',
+                )
+            else:
+                cancellation.state = 'carrier_intercept_required'
+                cancellation.save(update_fields=['state'])
+            order.save(update_fields=['updated_at'])
             return Response(
                 {'detail': 'The parcel was already handed to the carrier.'},
                 status=status.HTTP_409_CONFLICT,
             )
-        if order.status != 'cancelled' or order.cancellation_state != 'warehouse_stop_requested':
+        cancellation_state = cancellation.state if cancellation else 'none'
+        if order.status != 'cancelled' or cancellation_state != 'warehouse_stop_requested':
             detail = 'This order is not waiting for warehouse stop confirmation.'
-            if order.status == 'cancelled' and order.cancellation_state == 'none':
+            if order.status == 'cancelled' and cancellation_state == 'none':
                 detail = 'This legacy cancellation has no recorded stop request; reconcile it manually.'
             return Response(
                 {'detail': detail},
                 status=status.HTTP_409_CONFLICT,
             )
-        previous = order.cancellation_state
-        order.cancellation_state = 'warehouse_stopped'
+        previous = cancellation.state
         service = OrderService(workspace=request.workspace, user=request.user)
         service.release_stock_reservations(order)
-        order.save(update_fields=['cancellation_state', 'updated_at'])
+        cancellation.state = 'warehouse_stopped'
+        cancellation.save(update_fields=['state'])
+        order.save(update_fields=['updated_at'])
         from bfg.common.services import AuditService
         AuditService(workspace=request.workspace, user=request.user).log_update(
             order,
@@ -1129,7 +1146,15 @@ class OrderViewSet(viewsets.ModelViewSet):
         from bfg.support.models import SupportTicket, TicketAssignment
 
         order = Order.objects.select_for_update().get(pk=pk, workspace=request.workspace)
-        if order.status != 'cancelled' or order.cancellation_state != 'carrier_intercept_required':
+        cancellation = OrderCancellation.all_objects.select_for_update().filter(
+            order=order,
+            workspace=request.workspace,
+        ).first()
+        if (
+            order.status != 'cancelled'
+            or cancellation is None
+            or cancellation.state != 'carrier_intercept_required'
+        ):
             return Response(
                 {'detail': 'This order is not waiting for carrier interception.'},
                 status=status.HTTP_409_CONFLICT,
@@ -1157,7 +1182,7 @@ class OrderViewSet(viewsets.ModelViewSet):
                 subject=subject,
                 description=(
                     f'Order #{order.order_number} was cancelled after carrier custody.\n'
-                    f'Cancellation reason: {order.cancellation_reason or "Not recorded"}\n'
+                    f'Cancellation reason: {cancellation.reason or "Not recorded"}\n'
                     'Request interception with the carrier and record the provider confirmation reference in the order.\n'
                     f'Shipments:\n' + ('\n'.join(shipment_lines) or 'No shipment row found')
                 ),
@@ -1201,14 +1226,19 @@ class OrderViewSet(viewsets.ModelViewSet):
         order = Order.objects.select_for_update().get(pk=pk, workspace=request.workspace)
         # Lock consignments after the order to preserve the cancellation/handoff lock order.
         list(Consignment.objects.select_for_update().filter(workspace=request.workspace, orders=order))
-        if order.cancellation_state == 'carrier_intercepted':
-            if order.carrier_intercept_reference == reference:
+        cancellation = OrderCancellation.all_objects.select_for_update().filter(
+            order=order,
+            workspace=request.workspace,
+        ).first()
+        cancellation_state = cancellation.state if cancellation else 'none'
+        if cancellation_state == 'carrier_intercepted':
+            if cancellation.carrier_intercept_reference == reference:
                 return Response(self.get_serializer(order).data)
             return Response(
                 {'detail': 'Carrier interception was already confirmed with a different reference.'},
                 status=status.HTTP_409_CONFLICT,
             )
-        if order.status != 'cancelled' or order.cancellation_state != 'carrier_intercept_required':
+        if order.status != 'cancelled' or cancellation_state != 'carrier_intercept_required':
             return Response(
                 {'detail': 'This order is not waiting for carrier interception.'},
                 status=status.HTTP_409_CONFLICT,
@@ -1226,13 +1256,13 @@ class OrderViewSet(viewsets.ModelViewSet):
             )
         service = OrderService(workspace=request.workspace, user=request.user)
         service.release_stock_reservations(order)
-        previous = order.cancellation_state
-        order.cancellation_state = 'carrier_intercepted'
-        order.carrier_intercept_reference = reference
-        order.save(update_fields=[
-            'cancellation_state', 'carrier_intercept_reference',
-            'updated_at',
+        previous = cancellation.state
+        cancellation.state = 'carrier_intercepted'
+        cancellation.carrier_intercept_reference = reference
+        cancellation.save(update_fields=[
+            'state', 'carrier_intercept_reference',
         ])
+        order.save(update_fields=['updated_at'])
         from bfg.common.services import AuditService
         AuditService(workspace=request.workspace, user=request.user).log_update(
             order,

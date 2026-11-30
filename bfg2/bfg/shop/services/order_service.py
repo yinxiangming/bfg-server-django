@@ -16,7 +16,7 @@ from rest_framework.exceptions import ValidationError as APIValidationError
 
 from bfg.shop.exceptions import EmptyCart, InvalidOrderStatus
 from bfg.shop.models import (
-    Order, OrderItem, Cart, Store
+    Order, OrderCancellation, OrderItem, Cart, Store
 )
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -1182,8 +1182,14 @@ class OrderService(BaseService):
             order = self.release_stock_reservations(order)
         old_status = order.status
         order.status = 'cancelled'
-        order.cancellation_reason = reason
-        order.cancellation_state = cancellation_state
+        OrderCancellation.all_objects.update_or_create(
+            order=order,
+            defaults={
+                'workspace': self.workspace,
+                'reason': reason,
+                'state': cancellation_state,
+            },
+        )
         if reason:
             order.admin_note = f"Cancelled: {reason}\n{order.admin_note}"
         order.save()

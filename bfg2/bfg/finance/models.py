@@ -609,30 +609,11 @@ class Refund(models.Model):
         ('completed', _('Completed')),
         ('failed', _('Failed')),
     )
-    PROCESSING_METHOD_CHOICES = (
-        ('original_gateway', _('Original payment method')),
-        ('manual', _('Manual processing')),
-    )
-    
     payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name='refunds')
     idempotency_key = models.CharField(max_length=255)
     
     amount = models.DecimalField(_("Amount"), max_digits=10, decimal_places=2)
     reason = models.TextField(_("Reason"), blank=True)
-    processing_method = models.CharField(
-        _("Processing Method"),
-        max_length=24,
-        choices=PROCESSING_METHOD_CHOICES,
-        default='original_gateway',
-    )
-    forwarded_to = models.ForeignKey(
-        'common.StaffMember',
-        on_delete=models.PROTECT,
-        null=True,
-        blank=True,
-        related_name='manual_refunds_forwarded',
-        verbose_name=_("Forwarded To"),
-    )
     status = models.CharField(_("Status"), max_length=20, choices=STATUS_CHOICES, default='pending')
     
     # Gateway response
@@ -655,6 +636,26 @@ class Refund(models.Model):
     
     def __str__(self):
         return f"Refund {self.id} - {self.amount} {self.payment.currency.code}"
+
+
+class RefundHandling(models.Model):
+    """Processing instructions for refunds handled outside the original gateway."""
+
+    class Method(models.TextChoices):
+        ORIGINAL_GATEWAY = 'original_gateway', _('Original payment method')
+        MANUAL = 'manual', _('Manual processing')
+
+    refund = models.OneToOneField(Refund, on_delete=models.CASCADE, related_name='handling', primary_key=True)
+    method = models.CharField(_("Processing Method"), max_length=24, choices=Method.choices)
+    forwarded_to = models.ForeignKey(
+        'common.StaffMember', on_delete=models.PROTECT, null=True, blank=True,
+        related_name='manual_refund_assignments', verbose_name=_("Forwarded To"),
+    )
+
+    @classmethod
+    def method_for(cls, refund):
+        handling = getattr(refund, 'handling', None)
+        return handling.method if handling else cls.Method.ORIGINAL_GATEWAY
 
 
 class TaxRate(models.Model):

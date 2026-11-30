@@ -19,6 +19,7 @@ from bfg.core.read_only import exempt_from_read_only
 from bfg.common.constants import get_default_country_for_workspace
 from bfg.delivery.models import (
     Warehouse, PickupPoint, Carrier, FreightService, Manifest, Consignment,
+    ShipmentBookingRequest,
     Package, TrackingEvent, FreightStatus, DeliveryZone, PackagingType,
     FreightState, PackageTemplate
 )
@@ -547,14 +548,16 @@ class CarrierViewSet(viewsets.ModelViewSet):
         # retain their existing multi-shipment behaviour.
         delivery_service = DeliveryService(workspace=request.workspace, user=request.user)
         import hashlib
-        idempotency_fingerprint = hashlib.sha256(
-            f'{order.pk}:{carrier.pk}:{service_code}:{package_ids or "all"}:{shipping_address_id or order.shipping_address_id}'.encode('utf-8')
-        ).hexdigest()
+        idempotency_fingerprint = ''
+        if idempotency_key or mobile_single_shipment:
+            idempotency_fingerprint = hashlib.sha256(
+                f'{order.pk}:{carrier.pk}:{service_code}:{package_ids or "all"}:{shipping_address_id or order.shipping_address_id}'.encode('utf-8')
+            ).hexdigest()
 
-        def idempotency_replay(existing):
+        def idempotency_replay(existing, booking_request):
             same_operation = (
                 existing.orders.filter(pk=order.pk).exists()
-                and existing.idempotency_fingerprint == idempotency_fingerprint
+                and booking_request.idempotency_fingerprint == idempotency_fingerprint
             )
             if not same_operation:
                 return Response(
@@ -590,12 +593,13 @@ class CarrierViewSet(viewsets.ModelViewSet):
 
                 existing = None
                 if idempotency_key:
-                    existing = Consignment.objects.filter(
+                    booking_request = ShipmentBookingRequest.objects.filter(
                         workspace=request.workspace,
                         idempotency_key=idempotency_key,
-                    ).select_related('service__carrier').first()
+                    ).select_related('consignment__service__carrier').first()
+                    existing = booking_request.consignment if booking_request else None
                 if existing:
-                    return idempotency_replay(existing)
+                    return idempotency_replay(existing, booking_request)
 
                 if mobile_single_shipment:
                     existing_queryset = Consignment.objects.filter(
@@ -699,12 +703,13 @@ class CarrierViewSet(viewsets.ModelViewSet):
             # check as an ordinary retry.
             existing = None
             if idempotency_key:
-                existing = Consignment.objects.filter(
+                booking_request = ShipmentBookingRequest.objects.filter(
                     workspace=request.workspace,
                     idempotency_key=idempotency_key,
-                ).select_related('service__carrier').first()
+                ).select_related('consignment__service__carrier').first()
+                existing = booking_request.consignment if booking_request else None
             if existing is not None:
-                return idempotency_replay(existing)
+                return idempotency_replay(existing, booking_request)
             logging.getLogger(__name__).exception('Unable to reserve shipment for order %s', order.pk)
             return Response(
                 {'detail': 'Unable to reserve the selected packages. Refresh the order before retrying.'},
@@ -1402,7 +1407,7 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
                 workspace=request.workspace,
                 type='consignment'
             )
-            from bfg.shop.models import Order
+            from bfg.shop.models import Order, OrderCancellation
             from bfg.shop.services import OrderService
 
             with transaction.atomic():
@@ -1415,13 +1420,21 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
                     FreightState.CANCELLED.value, FreightState.RETURNED.value,
                 }
                 cancelled = [order for order in orders if order.status == 'cancelled']
+                cancellation_by_order = {
+                    item.order_id: item
+                    for item in OrderCancellation.all_objects.select_for_update().filter(
+                        workspace=request.workspace,
+                        order_id__in=[order.pk for order in cancelled],
+                    )
+                }
                 if cancelled and not is_stop_confirmation:
                     return Response(
                         {'detail': 'Fulfillment is stopped because an order was cancelled.'},
                         status=status.HTTP_409_CONFLICT,
                     )
                 if is_stop_confirmation and any(
-                    order.cancellation_state == 'carrier_intercept_required'
+                    cancellation_by_order.get(order.pk) is not None
+                    and cancellation_by_order[order.pk].state == 'carrier_intercept_required'
                     for order in cancelled
                 ):
                     return Response(
@@ -1429,7 +1442,8 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
                         status=status.HTTP_409_CONFLICT,
                     )
                 if is_stop_confirmation and any(
-                    order.cancellation_state not in {'warehouse_stop_requested', 'warehouse_stopped'}
+                    cancellation_by_order.get(order.pk) is None
+                    or cancellation_by_order[order.pk].state not in {'warehouse_stop_requested', 'warehouse_stopped'}
                     for order in cancelled
                 ):
                     return Response(
@@ -1441,11 +1455,13 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
                 if is_stop_confirmation:
                     order_service = OrderService(workspace=request.workspace, user=request.user)
                     for order in cancelled:
-                        previous = order.cancellation_state
+                        cancellation = cancellation_by_order[order.pk]
+                        previous = cancellation.state
                         if previous == 'warehouse_stop_requested':
                             order_service.release_stock_reservations(order)
-                            order.cancellation_state = 'warehouse_stopped'
-                            order.save(update_fields=['cancellation_state', 'updated_at'])
+                            cancellation.state = 'warehouse_stopped'
+                            cancellation.save(update_fields=['state'])
+                            order.save(update_fields=['updated_at'])
                             from bfg.common.services import AuditService
                             AuditService(
                                 workspace=request.workspace,
@@ -1530,7 +1546,7 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def handoff(self, request, consignment_number=None):
         """Record the physical carrier handoff, rejecting every stale cancelled screen."""
-        from bfg.shop.models import Order
+        from bfg.shop.models import Order, OrderCancellation
         from bfg.delivery.permissions import can_update_consignments
 
         if not can_update_consignments(request):
@@ -1554,10 +1570,14 @@ class ConsignmentViewSet(viewsets.ModelViewSet):
             consignment = Consignment.objects.select_for_update().get(pk=candidate.pk)
             blocked = next((order for order in orders if order.status == 'cancelled'), None)
             if blocked:
+                cancellation = OrderCancellation.all_objects.filter(
+                    workspace=request.workspace,
+                    order=blocked,
+                ).first()
                 return Response({
                     'detail': 'Carrier handoff blocked: the order was cancelled.',
                     'order_id': blocked.id,
-                    'cancellation_state': blocked.cancellation_state,
+                    'cancellation_state': cancellation.state if cancellation else 'none',
                 }, status=status.HTTP_409_CONFLICT)
             from bfg.delivery.custody import STAFF_HANDOFF_EVENT_TYPE, staff_handoff_event
             if staff_handoff_event(consignment) is None:

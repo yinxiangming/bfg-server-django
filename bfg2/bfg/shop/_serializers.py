@@ -13,7 +13,7 @@ from bfg.common.models import Media
 from bfg.common.serializers import MediaLinkSerializer as BaseMediaLinkSerializer, media_file_url_for_serializer
 from bfg.shop.models import (
     ProductCategory, ProductTag, Product, ProductVariant, VariantInventory,
-    Cart, CartItem, Order, OrderItem, ProductReview, Store,
+    Cart, CartItem, Order, OrderCancellation, OrderItem, ProductReview, Store,
     SalesChannel, ProductChannelListing, ChannelCollection, Return, ReturnLineItem,
     SubscriptionPlan, Wishlist
 )
@@ -23,6 +23,14 @@ from bfg.shop.schemas import (
 )
 from bfg.delivery.models import PackageTemplate
 from bfg.delivery.models import Package
+
+
+def order_cancellation_workflow(order):
+    """Resolve the optional workflow row; missing legacy rows read as defaults."""
+    try:
+        return order.cancellation
+    except OrderCancellation.DoesNotExist:
+        return None
 
 
 class ProductCategorySerializer(serializers.ModelSerializer):
@@ -658,6 +666,7 @@ class OrderListSerializer(serializers.ModelSerializer):
     has_payment_proof = serializers.SerializerMethodField()
     created_at = serializers.DateTimeField(format='%Y-%m-%dT%H:%M:%S', read_only=True)
     currency_code = serializers.SerializerMethodField()
+    cancellation_state = serializers.SerializerMethodField()
     
     class Meta:
         model = Order
@@ -716,6 +725,10 @@ class OrderListSerializer(serializers.ModelSerializer):
     def get_currency_code(self, obj):
         payment = next((item for item in obj.payments.all() if item.currency_id), None)
         return payment.currency.code if payment else ''
+
+    def get_cancellation_state(self, obj):
+        cancellation = order_cancellation_workflow(obj)
+        return cancellation.state if cancellation else 'none'
 
 class OrderCreateSerializer(serializers.ModelSerializer):
     """Order create serializer (for direct order creation)"""
@@ -779,6 +792,9 @@ class OrderDetailSerializer(serializers.ModelSerializer):
     attachments = serializers.SerializerMethodField()
     freight_service = serializers.SerializerMethodField()
     currency_code = serializers.SerializerMethodField()
+    cancellation_reason = serializers.SerializerMethodField()
+    cancellation_state = serializers.SerializerMethodField()
+    carrier_intercept_reference = serializers.SerializerMethodField()
     
     class Meta:
         model = Order
@@ -825,6 +841,18 @@ class OrderDetailSerializer(serializers.ModelSerializer):
             }
             for link in order_attachment_links(obj).select_related('media')
         ]
+
+    def get_cancellation_reason(self, obj):
+        cancellation = order_cancellation_workflow(obj)
+        return cancellation.reason if cancellation else ''
+
+    def get_cancellation_state(self, obj):
+        cancellation = order_cancellation_workflow(obj)
+        return cancellation.state if cancellation else 'none'
+
+    def get_carrier_intercept_reference(self, obj):
+        cancellation = order_cancellation_workflow(obj)
+        return cancellation.carrier_intercept_reference if cancellation else ''
 
     def get_pickup_point(self, obj):
         """Where the customer collects, flattened for the order page."""

@@ -12,7 +12,7 @@ from django.utils.translation import gettext_lazy as _
 from bfg.core.services import BaseService
 from bfg.finance.exceptions import PaymentFailed, InsufficientFunds
 from bfg.finance.models import (
-    Payment, PaymentGateway, PaymentMethod, Refund, Transaction, Currency
+    Payment, PaymentGateway, PaymentMethod, Refund, RefundHandling, Transaction, Currency
 )
 from bfg.common.models import Customer, StaffMember
 from bfg.common.services import AuditService
@@ -515,7 +515,9 @@ class PaymentService(BaseService):
                 idempotency_key=idempotency_key,
             ).first()
             if existing_attempt and (
-                existing_attempt.amount != amount or existing_attempt.reason != reason
+                existing_attempt.amount != amount
+                or existing_attempt.reason != reason
+                or RefundHandling.method_for(existing_attempt) != RefundHandling.Method.ORIGINAL_GATEWAY
             ):
                 raise ValidationError(
                     _("This Idempotency-Key was already used with different refund details.")
@@ -634,7 +636,7 @@ class PaymentService(BaseService):
         reason: str = '',
         *,
         idempotency_key: str,
-        forwarded_to: StaffMember,
+        forwarded_to: StaffMember | int,
     ) -> Refund:
         """Reserve refundable balance and record a real manual handoff."""
         from bfg.core.exceptions import ValidationError
@@ -663,8 +665,8 @@ class PaymentService(BaseService):
                 if (
                     existing.amount != amount
                     or existing.reason != reason
-                    or existing.processing_method != 'manual'
-                    or existing.forwarded_to_id != forwarded_to_id
+                    or RefundHandling.method_for(existing) != RefundHandling.Method.MANUAL
+                    or existing.handling.forwarded_to_id != forwarded_to_id
                 ):
                     raise ValidationError(
                         _("This Idempotency-Key was already used with different refund details.")
@@ -698,9 +700,10 @@ class PaymentService(BaseService):
                 reason=reason,
                 idempotency_key=idempotency_key,
                 status='processing',
-                processing_method='manual',
-                forwarded_to=handler,
                 created_by=self.user,
+            )
+            RefundHandling.objects.create(
+                refund=refund, method=RefundHandling.Method.MANUAL, forwarded_to=handler,
             )
             refund._idempotent_replay = False
             return refund
@@ -736,7 +739,7 @@ class PaymentService(BaseService):
         if refund.status == 'completed':
             return refund
 
-        if refund.processing_method == 'manual' and completed_by is None:
+        if RefundHandling.method_for(refund) == RefundHandling.Method.MANUAL and completed_by is None:
             raise PaymentFailed(_("A completion actor is required for a manual refund."))
 
         refund.gateway_refund_id = gateway_refund_id

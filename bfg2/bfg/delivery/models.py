@@ -316,7 +316,7 @@ class FreightState(Enum):
             (cls.CANCELLED.value, _("Cancelled")),
             (cls.RETURNED.value, _("Returned")),
         ]
-    
+
 
 class FreightStatus(models.Model):    
     """Freight status - workspace customizable"""
@@ -498,8 +498,6 @@ class Consignment(models.Model):
     orders = models.ManyToManyField('shop.Order', related_name='consignments')
     
     consignment_number = models.CharField(_("Consignment Number"), max_length=100, unique=True)
-    idempotency_key = models.CharField(max_length=255, null=True, blank=True)
-    idempotency_fingerprint = models.CharField(max_length=64, blank=True)
     tracking_number = models.CharField(_("Tracking Number"), max_length=100, blank=True)
     
     # Service
@@ -533,13 +531,7 @@ class Consignment(models.Model):
             models.Index(fields=['tracking_number']),
             models.Index(fields=['status']),
         ]
-        constraints = [
-            models.UniqueConstraint(
-                fields=['workspace', 'idempotency_key'],
-                name='delivery_consignment_workspace_idempotency_uniq',
-            ),
-        ]
-    
+
     def __str__(self):
         return self.consignment_number
 
@@ -562,6 +554,34 @@ class Consignment(models.Model):
         from bfg.delivery.custody import staff_handoff_event
         event = staff_handoff_event(self)
         return event.created_by_id if event else None
+
+
+class ShipmentBookingRequest(TenantScopedModel):
+    """Durable reservation of one carrier-booking attempt."""
+
+    workspace = models.ForeignKey(
+        'common.Workspace', on_delete=models.CASCADE, related_name='shipment_booking_requests',
+    )
+    consignment = models.OneToOneField(
+        Consignment, on_delete=models.CASCADE, related_name='booking_request',
+    )
+    idempotency_key = models.CharField(max_length=255, null=True, blank=True)
+    idempotency_fingerprint = models.CharField(max_length=64, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['workspace', '-created_at'])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['workspace', 'idempotency_key'],
+                name='delivery_booking_request_workspace_key_uniq',
+            ),
+        ]
+        base_manager_name = 'all_objects'
+
+    def __str__(self):
+        return f"Booking request for {self.consignment.consignment_number}"
 
 
 class Package(models.Model):

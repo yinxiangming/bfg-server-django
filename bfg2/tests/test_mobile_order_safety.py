@@ -17,14 +17,15 @@ from bfg.delivery.models import (
     FreightState,
     FreightStatus,
     Package,
+    ShipmentBookingRequest,
     TrackingEvent,
     Warehouse,
 )
-from bfg.finance.models import Currency, Payment, PaymentGateway, Refund, Transaction
+from bfg.finance.models import Currency, Payment, PaymentGateway, Refund, RefundHandling, Transaction
 from bfg.finance.services import PaymentService
 from bfg.finance.serializers import PaymentSerializer, RefundSerializer
 from bfg.shop.models import (
-    Order, OrderItem, OrderItemStockReservation, Product, ProductVariant,
+    Order, OrderCancellation, OrderItem, OrderItemStockReservation, Product, ProductVariant,
     Store, VariantInventory,
 )
 from bfg.support.models import SupportTicket
@@ -111,6 +112,9 @@ def test_refund_route_filters_the_immutable_ledger_to_the_selected_workspace_and
     rows = response_rows(response)
     assert [row['payment'] for row in rows] == [payment_a.id]
     assert rows[0]['idempotency_key'] == 'mobile-a'
+    assert rows[0]['processing_method'] == 'original_gateway'
+    assert rows[0]['forwarded_to'] is None
+    assert not RefundHandling.objects.filter(refund__payment=payment_a).exists()
 
     by_key = client.get('/api/v1/finance/refunds/?idempotency_key=mobile-a')
     assert [row['id'] for row in response_rows(by_key)] == [rows[0]['id']]
@@ -360,6 +364,32 @@ def test_ship_order_replays_the_existing_consignment_instead_of_booking_twice():
     assert uncertain_package.consignment_id == uncertain_consignment.id
     uncertain_ship.assert_called_once()
 
+    plain_order = make_order(workspace, customer, 'MOBILE-SHIP-PLAIN')
+    plain_order.shipping_address = address
+    plain_order.save(update_fields=['shipping_address'])
+    Package.objects.create(
+        order=plain_order,
+        package_number='MOBILE-PACKAGE-PLAIN',
+        weight=Decimal('1.00'),
+        pieces=1,
+        state=FreightState.PENDING.value,
+        status=package_status,
+    )
+    with patch(
+        'bfg.delivery.services.DeliveryService.ship_consignment',
+        return_value={'success': True, 'tracking_number': 'NZ-PLAIN-1'},
+    ):
+        plain = client.post(
+            url,
+            {'order_id': plain_order.id, 'service_code': service.code},
+            format='json',
+        )
+    plain_consignment = Consignment.objects.get(workspace=workspace, orders=plain_order)
+    assert plain.status_code == 200, plain.data
+    assert not ShipmentBookingRequest.all_objects.filter(
+        consignment=plain_consignment,
+    ).exists()
+
     # Simulate two workers both missing the first lookup, then the current
     # worker losing the database workspace/key unique race. It must replay the
     # committed winner rather than turn the duplicate-key exception into 400.
@@ -381,8 +411,6 @@ def test_ship_order_replays_the_existing_consignment_instead_of_booking_twice():
     winner = Consignment.objects.create(
         workspace=workspace,
         consignment_number='CON-MOBILE-RACE-WINNER',
-        idempotency_key=race_key,
-        idempotency_fingerprint=race_fingerprint,
         service=service,
         sender_address=address,
         recipient_address=address,
@@ -390,7 +418,13 @@ def test_ship_order_replays_the_existing_consignment_instead_of_booking_twice():
         status=consignment_status,
     )
     winner.orders.add(race_order)
-    real_filter = Consignment.objects.filter
+    ShipmentBookingRequest.all_objects.create(
+        workspace=workspace,
+        consignment=winner,
+        idempotency_key=race_key,
+        idempotency_fingerprint=race_fingerprint,
+    )
+    real_filter = ShipmentBookingRequest.objects.filter
     key_lookups = 0
 
     def hide_winner_from_first_lookup(*args, **kwargs):
@@ -398,10 +432,10 @@ def test_ship_order_replays_the_existing_consignment_instead_of_booking_twice():
         if kwargs.get('idempotency_key') == race_key:
             key_lookups += 1
             if key_lookups == 1:
-                return Consignment.objects.none()
+                return ShipmentBookingRequest.objects.none()
         return real_filter(*args, **kwargs)
 
-    with patch.object(Consignment.objects, 'filter', side_effect=hide_winner_from_first_lookup), patch(
+    with patch.object(ShipmentBookingRequest.objects, 'filter', side_effect=hide_winner_from_first_lookup), patch(
         'bfg.delivery.services.DeliveryService.create_consignment',
         side_effect=IntegrityError('duplicate workspace/idempotency key'),
     ):
@@ -556,7 +590,8 @@ def test_cancelled_labelled_order_blocks_stale_handoff_until_warehouse_confirms_
     assert stale_label.status_code == 409, stale_label.data
     assert stale_package.status_code == 400, stale_package.data
     assert stopped.status_code == 200, stopped.data
-    assert order.cancellation_state == 'warehouse_stopped'
+    cancellation = OrderCancellation.all_objects.get(order=order)
+    assert cancellation.state == 'warehouse_stopped'
     assert order.warehouse_stopped_at is not None
     assert consignment.handed_off_at is None
     assert package.consignment_id == consignment.id
@@ -642,7 +677,8 @@ def test_handed_off_order_enters_carrier_intercept_instead_of_claiming_warehouse
         event_type='staff_handoff',
     ).count() == 1
     assert cancelled.status_code == 200, cancelled.data
-    assert order.cancellation_state == 'carrier_intercept_required'
+    cancellation = OrderCancellation.all_objects.get(order=order)
+    assert cancellation.state == 'carrier_intercept_required'
 
 
 @pytest.mark.django_db
@@ -719,7 +755,8 @@ def test_legacy_in_transit_state_blocks_warehouse_stop_and_holds_stock_until_car
     inventory.refresh_from_db()
     reservation.refresh_from_db()
     assert cancelled.status_code == 200, cancelled.data
-    assert order.cancellation_state == 'carrier_intercept_required'
+    cancellation = OrderCancellation.all_objects.get(order=order)
+    assert cancellation.state == 'carrier_intercept_required'
     assert false_warehouse_stop.status_code == 409
     assert continued_transit.status_code == 409
     assert inventory.reserved == 1
@@ -753,8 +790,9 @@ def test_legacy_in_transit_state_blocks_warehouse_stop_and_holds_stock_until_car
     assert SupportTicket.all_objects.filter(pk=followup.data['id'], related_order=order).exists()
     assert status_cannot_bypass_reference.status_code == 409
     assert intercepted.status_code == 200, intercepted.data
-    assert order.cancellation_state == 'carrier_intercepted'
-    assert order.carrier_intercept_reference == 'CARRIER-CASE-10482'
+    cancellation.refresh_from_db()
+    assert cancellation.state == 'carrier_intercepted'
+    assert cancellation.carrier_intercept_reference == 'CARRIER-CASE-10482'
     assert order.carrier_intercepted_at is not None
     assert order.carrier_intercepted_by == admin
     assert inventory.reserved == 0
@@ -793,9 +831,7 @@ def test_order_patch_cannot_write_fulfillment_workflow_fields():
     assert response.status_code == 200, response.data
     assert order.status == 'pending'
     assert order.payment_status == 'paid'
-    assert order.cancellation_state == 'none'
-    assert order.cancellation_reason == ''
-    assert order.carrier_intercept_reference == ''
+    assert not OrderCancellation.all_objects.filter(order=order).exists()
 
 
 @pytest.mark.django_db
@@ -812,10 +848,11 @@ def test_original_refund_capability_rejects_offline_gateway_and_reserves_manual_
         gateway=gateway, gateway_transaction_id='manual-reference',
         payment_number='PAY-MOBILE-CAPABILITY', amount=Decimal('68.00'), status='completed',
     )
-    Refund.objects.create(
+    refund = Refund.objects.create(
         payment=payment, amount=Decimal('20.00'), reason='Pending manual transfer',
-        status='processing', processing_method='manual', idempotency_key='manual-outstanding',
+        status='processing', idempotency_key='manual-outstanding',
     )
+    RefundHandling.objects.create(refund=refund, method=RefundHandling.Method.MANUAL)
     admin = User.objects.create_superuser(username='mobile-refund-capability-admin', password='x')
     request = SimpleNamespace(workspace=workspace)
     serialized = PaymentSerializer(payment, context={'request': request}).data
@@ -883,13 +920,21 @@ def test_manual_refund_reserves_balance_and_is_not_completed_until_explicit_conf
         HTTP_IDEMPOTENCY_KEY='mobile-manual-refund-two',
     )
 
+    reused_as_gateway = client.post(
+        '/api/v1/finance/refunds/', {**payload, 'processing_method': 'original_gateway'},
+        format='json', **headers,
+    )
+    assert reused_as_gateway.status_code == 400
+    assert 'already used with different refund details' in str(reused_as_gateway.data)
     refund = Refund.objects.get(pk=first.data['id'])
     assert first.status_code == 201, first.data
     assert replay.status_code == 200, replay.data
     assert excessive.status_code == 400, excessive.data
-    assert refund.processing_method == 'manual'
+    assert first.data['processing_method'] == 'manual'
+    assert refund.handling.method == RefundHandling.Method.MANUAL
     assert refund.status == 'processing'
-    assert refund.forwarded_to_id == handler.id
+    assert refund.handling.forwarded_to_id == handler.id
+    assert first.data['forwarded_to'] == handler.id
     assert first.data['forwarded_to_user_id'] == handler_user.id
     assert first.data['forwarded_to_display'] == 'Mina Ledger'
     assert first.data['forwarded_at'] == first.data['created_at']

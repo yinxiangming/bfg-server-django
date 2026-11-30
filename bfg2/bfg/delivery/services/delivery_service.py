@@ -15,7 +15,7 @@ from bfg.core.exceptions import ValidationError
 from bfg.delivery.exceptions import DeliveryUnavailable
 from bfg.delivery.models import (
     Warehouse, Carrier, FreightService, Manifest, Consignment,
-    Package, TrackingEvent, FreightStatus, FreightState
+    Package, ShipmentBookingRequest, TrackingEvent, FreightStatus, FreightState
 )
 from bfg.shop.models import Order
 from bfg.common.models import Address
@@ -90,8 +90,6 @@ class DeliveryService(BaseService):
         consignment = Consignment.objects.create(
             workspace=self.workspace,
             consignment_number=consignment_number,
-            idempotency_key=kwargs.get('idempotency_key'),
-            idempotency_fingerprint=kwargs.get('idempotency_fingerprint', ''),
             tracking_number=kwargs.get('tracking_number', ''),
             service=service,
             sender_address=sender_address,
@@ -101,6 +99,15 @@ class DeliveryService(BaseService):
             ship_date=kwargs.get('ship_date'),
             estimated_delivery=kwargs.get('estimated_delivery'),
         )
+        idempotency_key = kwargs.get('idempotency_key')
+        idempotency_fingerprint = kwargs.get('idempotency_fingerprint', '')
+        if idempotency_key or idempotency_fingerprint:
+            ShipmentBookingRequest.all_objects.create(
+                workspace=self.workspace,
+                consignment=consignment,
+                idempotency_key=idempotency_key,
+                idempotency_fingerprint=idempotency_fingerprint,
+            )
         
         # Link orders
         consignment.orders.set(orders)

@@ -10,7 +10,7 @@ from rest_framework import serializers
 from bfg.common.models import Address
 from bfg.finance.models import (
     Currency, PaymentGateway, PaymentMethod, Brand, FinancialCode,
-    Invoice, InvoiceItem, InvoiceSettings, Payment, Refund, TaxRate, Transaction,
+    Invoice, InvoiceItem, InvoiceSettings, Payment, Refund, RefundHandling, TaxRate, Transaction,
     Wallet, WithdrawalRequest,
 )
 
@@ -762,11 +762,16 @@ def _manual_refund_entries(refunds):
 class RefundListSerializer(serializers.ListSerializer):
     def to_representation(self, data):
         rows = list(data.all() if hasattr(data, 'all') else data)
-        completed = [r for r in rows if r.processing_method == 'manual' and r.status == 'completed']
+        completed = [r for r in rows if r.status == 'completed' and RefundHandling.method_for(r) == RefundHandling.Method.MANUAL]
         actors = {(e.workspace_id, e.source_id): e.created_by for e in _manual_refund_entries(completed)} if completed else {}
         for refund in completed:
             refund._completion_actor = actors.get((refund.payment.workspace_id, refund.pk))
         return super().to_representation(rows)
+
+
+class RefundProcessingMethodField(serializers.ChoiceField):
+    def get_attribute(self, refund):
+        return RefundHandling.method_for(refund)
 
 
 class RefundSerializer(serializers.ModelSerializer):
@@ -774,7 +779,9 @@ class RefundSerializer(serializers.ModelSerializer):
     payment_number = serializers.CharField(source='payment.payment_number', read_only=True)
     currency_code = serializers.CharField(source='payment.currency.code', read_only=True)
     forwarded_at = serializers.SerializerMethodField()
-    forwarded_to_user_id = serializers.IntegerField(source='forwarded_to.user_id', read_only=True)
+    processing_method = RefundProcessingMethodField(choices=RefundHandling.Method.choices, default=RefundHandling.Method.ORIGINAL_GATEWAY)
+    forwarded_to = serializers.IntegerField(source='handling.forwarded_to_id', min_value=1, required=False, allow_null=True)
+    forwarded_to_user_id = serializers.IntegerField(source='handling.forwarded_to.user_id', read_only=True, default=None)
     forwarded_to_display = serializers.SerializerMethodField()
     manual_completed_by = serializers.SerializerMethodField()
     manual_completed_by_display = serializers.SerializerMethodField()
@@ -805,16 +812,17 @@ class RefundSerializer(serializers.ModelSerializer):
 
     def get_forwarded_at(self, obj):
         """The manual handoff occurs when the immutable refund request is created."""
-        if obj.processing_method != 'manual':
+        if RefundHandling.method_for(obj) != RefundHandling.Method.MANUAL:
             return None
         return serializers.DateTimeField().to_representation(obj.created_at)
 
     def get_forwarded_to_display(self, obj):
-        return self._user_display(obj.forwarded_to.user if obj.forwarded_to_id else None)
+        handling = getattr(obj, 'handling', None)
+        return self._user_display(handling.forwarded_to.user if handling and handling.forwarded_to_id else None)
 
     @staticmethod
     def _completion_actor(obj):
-        if obj.processing_method != 'manual' or obj.status != 'completed':
+        if obj.status != 'completed' or RefundHandling.method_for(obj) != RefundHandling.Method.MANUAL:
             return None
         if not hasattr(obj, '_completion_actor'):
             entry = _manual_refund_entries([obj]).first()
@@ -834,7 +842,7 @@ class RefundSerializer(serializers.ModelSerializer):
         amount = data.get('amount')
         if amount is not None and Decimal(str(amount)) <= 0:
             raise serializers.ValidationError({'amount': 'Refund amount must be greater than zero.'})
-        if data.get('processing_method') == 'manual' and not data.get('forwarded_to'):
+        if data.get('processing_method') == RefundHandling.Method.MANUAL and not data.get('handling', {}).get('forwarded_to_id'):
             raise serializers.ValidationError({'forwarded_to': 'Choose who will process the manual refund.'})
         return data
 

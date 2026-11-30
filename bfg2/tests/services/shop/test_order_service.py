@@ -657,8 +657,9 @@ def test_cancel_order_normal(monkeypatch):
     release.assert_called_once_with(order)
     order.refresh_from_db()
     assert result.status == order.status == "cancelled"
-    assert order.cancellation_state == "cancelled_before_fulfillment"
-    assert order.cancellation_reason == "Customer request"
+    cancellation = order.cancellation
+    assert cancellation.state == "cancelled_before_fulfillment"
+    assert cancellation.reason == "Customer request"
     emit.assert_called_once_with("order.cancelled", {
         "order": order, "old_status": "pending", "reason": "Customer request",
     })

@@ -256,6 +256,13 @@ def test_ship_order_replays_the_existing_consignment_instead_of_booking_twice():
     queue_before_rows = response_rows(queue_before)
     assert [row['id'] for row in queue_before_rows] == [order.id]
 
+    for exception in (IntegrityError('internal reservation details'), RuntimeError('internal reservation details')):
+        with patch('bfg.delivery.services.DeliveryService.create_consignment', side_effect=exception):
+            failed = client.post(url, payload, format='json', **headers)
+        assert failed.status_code == 400
+        assert 'internal reservation details' not in str(failed.data)
+        assert not Consignment.objects.filter(workspace=workspace, orders=order).exists()
+
     def carrier_accepts_after_local_attempt(consignment, service_code):
         assert Consignment.objects.filter(pk=consignment.pk, orders=order).exists()
         assert Package.objects.filter(pk=selected_package.pk, consignment=consignment).exists()

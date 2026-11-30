@@ -91,8 +91,8 @@ class MediaViewSet(viewsets.ModelViewSet):
         if folder:
             try:
                 _validated_folder_name(folder)
-            except ValueError as exc:
-                raise serializers.ValidationError({'folder': str(exc)})
+            except ValueError:
+                raise serializers.ValidationError({'folder': 'Enter a single folder name without path separators.'}) from None
         serializer.save(workspace=self.request.workspace)
     
     @action(detail=False, methods=['post'], url_path='upload-image')
@@ -103,8 +103,8 @@ class MediaViewSet(viewsets.ModelViewSet):
         if folder:
             try:
                 _validated_folder_name(folder)
-            except ValueError as exc:
-                raise serializers.ValidationError({'folder': str(exc)})
+            except ValueError:
+                raise serializers.ValidationError({'folder': 'Enter a single folder name without path separators.'}) from None
         if folder == 'package-photos':
             import uuid
             from bfg.common.storage import store_sensitive_file

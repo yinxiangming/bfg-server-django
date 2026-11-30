@@ -4,6 +4,8 @@ BFG Delivery Module API Views
 ViewSets for delivery module
 """
 
+import logging
+
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -690,7 +692,7 @@ class CarrierViewSet(viewsets.ModelViewSet):
                 {'detail': 'Order not found'},
                 status=status.HTTP_404_NOT_FOUND,
             )
-        except IntegrityError as exc:
+        except IntegrityError:
             # A simultaneous request can pass the first lookup and lose the
             # workspace/key unique race. Re-read the winner after our failed
             # transaction has rolled back, then apply the same compatibility
@@ -703,13 +705,15 @@ class CarrierViewSet(viewsets.ModelViewSet):
                 ).select_related('service__carrier').first()
             if existing is not None:
                 return idempotency_replay(existing)
+            logging.getLogger(__name__).exception('Unable to reserve shipment for order %s', order.pk)
             return Response(
-                {'detail': str(exc)},
+                {'detail': 'Unable to reserve the selected packages. Refresh the order before retrying.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        except Exception as e:
+        except Exception:
+            logging.getLogger(__name__).exception('Unable to prepare shipment for order %s', order.pk)
             return Response(
-                {'detail': str(e)},
+                {'detail': 'Unable to prepare this shipment. Check the order and available packages.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -718,10 +722,16 @@ class CarrierViewSet(viewsets.ModelViewSet):
         # to block an unsafe retry.
         try:
             # Ship the consignment using carrier plugin
-            ship_result = delivery_service.ship_consignment(
-                consignment=consignment,
-                service_code=service_code
-            )
+            try:
+                ship_result = delivery_service.ship_consignment(
+                    consignment=consignment,
+                    service_code=service_code
+                )
+            except Exception:
+                logging.getLogger(__name__).exception('Carrier booking failed for consignment %s', consignment.pk)
+                if not (idempotency_key or mobile_single_shipment):
+                    return Response({'detail': 'Could not confirm the carrier booking.'}, status=status.HTTP_400_BAD_REQUEST)
+                ship_result = {'success': False}
             
             if not ship_result.get('success'):
                 # Carrier plugins also encode timeouts and transport failures as
@@ -742,7 +752,7 @@ class CarrierViewSet(viewsets.ModelViewSet):
                             'The carrier result is uncertain. The local shipment attempt was retained '
                             'for reconciliation; do not submit it again.'
                         ),
-                        'error': ship_result.get('error', 'Carrier booking result is uncertain.'),
+                        'error': 'Carrier booking result is uncertain.',
                     }, status=status.HTTP_202_ACCEPTED)
 
                 # Preserve the legacy non-idempotent caller contract: release
@@ -771,9 +781,10 @@ class CarrierViewSet(viewsets.ModelViewSet):
                 'idempotent_replay': False,
             })
             
-        except Exception as e:
+        except Exception:
+            logging.getLogger(__name__).exception('Unable to confirm booking for consignment %s', consignment.pk)
             return Response(
-                {'detail': str(e)},
+                {'detail': 'Could not confirm the carrier booking. Check the existing shipment before retrying.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 

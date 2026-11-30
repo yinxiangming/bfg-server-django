@@ -5,6 +5,41 @@ import django.db.models.manager
 from django.db import migrations, models
 
 
+def require_immediate_predecessor_schema(apps, schema_editor):
+    """Fail closed before touching an older, evidence-bearing draft schema."""
+    Order = apps.get_model('shop', 'Order')
+    connection = schema_editor.connection
+    with connection.cursor() as cursor:
+        columns = {
+            item.name
+            for item in connection.introspection.get_table_description(
+                cursor, Order._meta.db_table,
+            )
+        }
+    expected = {
+        'cancellation_reason',
+        'cancellation_state',
+        'carrier_intercept_reference',
+    }
+    older_evidence = {
+        'cancellation_requested_at',
+        'cancellation_requested_by_id',
+        'warehouse_stopped_at',
+        'warehouse_stopped_by_id',
+        'carrier_intercepted_at',
+        'carrier_intercepted_by_id',
+    }
+    unexpected = sorted(columns & older_evidence)
+    missing = sorted(expected - columns)
+    if unexpected or missing:
+        raise RuntimeError(
+            'Unsupported earlier cancellation draft schema detected before any migration writes. '
+            f'Extra evidence columns: {unexpected or "none"}; missing predecessor columns: {missing or "none"}. '
+            'Use a dedicated compatibility migration to preserve actor/time evidence in AuditLog '
+            'and reason/state/reference in OrderCancellation before applying shop 0014.'
+        )
+
+
 def copy_order_cancellations(apps, schema_editor):
     Order = apps.get_model('shop', 'Order')
     OrderCancellation = apps.get_model('shop', 'OrderCancellation')
@@ -51,6 +86,10 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunPython(
+            require_immediate_predecessor_schema,
+            migrations.RunPython.noop,
+        ),
         migrations.CreateModel(
             name='OrderCancellation',
             fields=[

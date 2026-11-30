@@ -7,6 +7,30 @@ from django.db import migrations, models
 from django.db.models import Q
 
 
+def require_immediate_predecessor_schema(apps, schema_editor):
+    """Fail closed before touching an older, evidence-bearing draft schema."""
+    Consignment = apps.get_model('delivery', 'Consignment')
+    connection = schema_editor.connection
+    with connection.cursor() as cursor:
+        columns = {
+            item.name
+            for item in connection.introspection.get_table_description(
+                cursor, Consignment._meta.db_table,
+            )
+        }
+    expected = {'idempotency_key', 'idempotency_fingerprint'}
+    older_evidence = {'handed_off_at', 'handed_off_by_id'}
+    unexpected = sorted(columns & older_evidence)
+    missing = sorted(expected - columns)
+    if unexpected or missing:
+        raise RuntimeError(
+            'Unsupported earlier shipment draft schema detected before any migration writes. '
+            f'Extra custody columns: {unexpected or "none"}; missing predecessor columns: {missing or "none"}. '
+            'Use a dedicated compatibility migration to preserve handoff evidence in TrackingEvent '
+            'and booking values in ShipmentBookingRequest before applying delivery 0006.'
+        )
+
+
 def copy_booking_requests(apps, schema_editor):
     Consignment = apps.get_model('delivery', 'Consignment')
     ShipmentBookingRequest = apps.get_model('delivery', 'ShipmentBookingRequest')
@@ -50,6 +74,10 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunPython(
+            require_immediate_predecessor_schema,
+            migrations.RunPython.noop,
+        ),
         migrations.CreateModel(
             name='ShipmentBookingRequest',
             fields=[

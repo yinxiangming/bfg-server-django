@@ -4,6 +4,19 @@ import django.db.models.deletion
 from django.db import migrations, models
 
 
+def check_refund_layout(apps, schema_editor):
+    connection = schema_editor.connection
+    table = apps.get_model('finance', 'Refund')._meta.db_table
+    with connection.cursor() as cursor:
+        columns = {c.name for c in connection.introspection.get_table_description(cursor, table)}
+    if not {'forwarded_to_id', 'processing_method'} <= columns or {'forwarded_to', 'forwarded_at', 'manual_completed_by_id'} & columns:
+        raise RuntimeError(
+            'Finance 0011 has an earlier experimental layout. Preserve the original refund handler '
+            'text, handoff time and completion actor, and reconcile the handler with a workspace '
+            'staff member before migrating. RefundHandling has not been created.'
+        )
+
+
 def copy_to_handling(apps, schema_editor):
     alias = schema_editor.connection.alias
     Refund = apps.get_model('finance', 'Refund')
@@ -40,6 +53,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunPython(check_refund_layout, migrations.RunPython.noop),
         migrations.CreateModel(
             name='RefundHandling',
             fields=[
